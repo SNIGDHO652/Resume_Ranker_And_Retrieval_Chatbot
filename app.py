@@ -83,13 +83,11 @@ def extract_text_from_pdf(uploaded_file) -> str:
 
 
 def extract_text_from_uploaded(uploaded_file) -> str:
-    if uploaded_file.type == "text/plain" or uploaded_file.name.lower().endswith(
-        ".txt"
-    ):
-        try:
-            return uploaded_file.read().decode("utf-8")
-        except Exception:
-            return uploaded_file.getvalue().decode("utf-8")
+    if uploaded_file.type == "text/plain" or uploaded_file.name.lower().endswith(".txt"):
+        content = uploaded_file.read()
+        if isinstance(content, bytes):
+            return content.decode("utf-8", errors="ignore")
+        return content
     return extract_text_from_pdf(uploaded_file)
 
 
@@ -506,8 +504,280 @@ def extractive_answer(question: str, retrieved: List[Dict]) -> str:
         lines.append(f"{r['candidate_name']} ({r['score']:.3f}): {snippet}")
     return "Extractive results:\n" + "\n".join(lines)
 
-st.set_page_config(page_title="Resume_Ranker_Contextual_Chatbot_ATS", layout="wide")
-st.title("Resume Ranker + Contextual Chatbot & ATS")
+
+def get_candidate_names_from_index(index: Dict) -> List[str]:
+    return sorted(
+        {
+            meta.get("candidate_name", "")
+            for meta in index.get("meta", [])
+            if meta.get("candidate_name")
+        }
+    )
+
+
+def score_resumes_against_jd(jd_text: str, resumes: List[Tuple[str, str]]) -> List[Dict]:
+    jd_emb = model.encode([jd_text], convert_to_numpy=True, show_progress_bar=False)
+    results: List[Dict] = []
+    for fname, txt in resumes:
+        emb = model.encode([txt], convert_to_numpy=True, show_progress_bar=False)
+        sem_sim = float(cosine_similarity(jd_emb, emb)[0][0])
+        results.append(
+            {
+                "filename": fname,
+                "name": extract_name(txt),
+                "semantic_score": sem_sim,
+                "section_scores": section_match_scores(jd_text, txt),
+                "text": txt,
+            }
+        )
+    return sorted(results, key=lambda item: item["semantic_score"], reverse=True)
+
+
+def run_ats_evaluation(jd_text: str, resumes: List[Tuple[str, str]], rag_index: Optional[Dict], use_llm: bool) -> List[Dict]:
+    client_ok = use_llm and USE_OLLAMA and cached_ollama_client() is not None and rag_index is not None
+    evaluations: List[Dict] = []
+
+    for fname, txt in resumes:
+        name = extract_name(txt)
+        llm_result = None
+        if client_ok:
+            llm_result = llm_evaluate_ats(name, txt, jd_text, rag_index, top_k=LLM_ATS_TOP_K)
+
+        if llm_result:
+            evaluations.append(
+                {
+                    "filename": fname,
+                    "name": name,
+                    "ats_score": round(llm_result.get("ats_score", 0.0), 2),
+                    "issues": llm_result.get("issues", []),
+                    "recommendations": llm_result.get("recommendations", []),
+                    "section_scores": llm_result.get("section_scores", {}),
+                    "short_summary": llm_result.get("short_summary", ""),
+                    "method": "llm",
+                }
+            )
+        else:
+            h = heuristic_ats(txt, jd_text)
+            evaluations.append(
+                {
+                    "filename": fname,
+                    "name": name,
+                    "ats_score": h["ats_score"],
+                    "issues": h["issues"],
+                    "recommendations": h["recommendations"],
+                    "section_scores": h["section_scores"],
+                    "short_summary": "",
+                    "method": "heuristic",
+                }
+            )
+
+    return sorted(evaluations, key=lambda item: item["ats_score"], reverse=True)
+
+
+def render_sidebar() -> Dict[str, object]:
+    st.sidebar.markdown("---")
+    st.sidebar.subheader("Core Settings")
+    chunk_tokens = st.sidebar.slider("Chunk tokens (approx words)", 100, 600, DEFAULT_CHUNK_TOKENS, step=20)
+    overlap_tokens = st.sidebar.slider("Chunk overlap (tokens)", 0, 200, DEFAULT_CHUNK_OVERLAP_TOKENS, step=10)
+    top_k_chat = st.sidebar.slider("Retriever top_k (chat)", 1, 12, DEFAULT_TOP_K)
+    use_llm_for_ats = st.sidebar.checkbox("Use Ollama for ATS (if available)", value=True)
+    show_debug = st.sidebar.checkbox("Show debug info", value=False)
+    st.sidebar.markdown("---")
+    st.sidebar.caption(f"Fuzzy heading matching threshold: {FUZZY_THRESHOLD}")
+
+    return {
+        "chunk_tokens": chunk_tokens,
+        "overlap_tokens": overlap_tokens,
+        "top_k_chat": top_k_chat,
+        "use_llm_for_ats": use_llm_for_ats,
+        "show_debug": show_debug,
+    }
+
+
+def render_upload_page() -> None:
+    st.header("Upload Job Description & Resumes")
+    jd_file = st.file_uploader("Job Description (PDF or TXT)", type=["pdf", "txt"], key="jd_upload")
+    resume_files = st.file_uploader(
+        "Candidate Resumes (PDF) — multiple",
+        type=["pdf"],
+        accept_multiple_files=True,
+        key="res_upload",
+    )
+
+    if st.button("Save uploads to session"):
+        if jd_file is None:
+            st.error("Please upload a Job Description.")
+            return
+        if not resume_files:
+            st.error("Please upload at least one resume.")
+            return
+
+        jd_text = extract_text_from_uploaded(jd_file)
+        resumes = [(resume.name, extract_text_from_uploaded(resume)) for resume in resume_files]
+        st.session_state["jd_text"] = jd_text
+        st.session_state["resumes"] = resumes
+        st.success(f"Saved {len(resumes)} resumes and JD to session. Now go to 'Ranking'.")
+
+
+def render_ranking_page(settings: Dict[str, object]) -> None:
+    st.header("Ranking — Semantic match & Build RAG index")
+    if "jd_text" not in st.session_state or "resumes" not in st.session_state:
+        st.info("No uploads found in session. Please upload files on the 'Upload' page and click Save.")
+        return
+
+    jd_text = st.session_state["jd_text"]
+    resumes = st.session_state["resumes"]
+
+    with st.expander("Job Description (preview)"):
+        st.write(jd_text[:4000])
+
+    if st.button("Run ranking & build index"):
+        with st.spinner("Computing embeddings & ranking..."):
+            st.session_state["semantic_scored"] = score_resumes_against_jd(jd_text, resumes)
+            st.session_state["rag_index"] = build_rag_index(
+                resumes,
+                settings["chunk_tokens"],
+                settings["overlap_tokens"],
+                max(LLM_ATS_TOP_K, settings["top_k_chat"], DEFAULT_TOP_K),
+            )
+        st.success("Ranking & RAG index built. Move to 'ATS Insights' or 'Chatbot'.")
+
+    if "semantic_scored" in st.session_state:
+        st.subheader("Top semantic matches")
+        for idx, scored in enumerate(st.session_state["semantic_scored"], start=1):
+            cols = st.columns([1, 1, 4, 2])
+            cols[0].write(f"**{idx}**")
+            cols[1].metric("Score", f"{scored['semantic_score']:.3f}")
+            cols[2].markdown(f"**{scored['name']}** — `{scored['filename']}`")
+            cols[3].write(f"Overall section match: {scored['section_scores'].get('overall', 0):.1f}%")
+            with st.expander("Preview / section scores"):
+                st.markdown("**Section-wise scores (0-100%)**")
+                st.json(scored.get("section_scores", {}))
+                st.markdown("Resume preview")
+                st.write(scored["text"][:3000])
+
+
+def render_chatbot_page(settings: Dict[str, object]) -> None:
+    st.header("RAG Chatbot — Ask about candidates")
+    if "rag_index" not in st.session_state:
+        st.info("Build RAG index first on the 'Ranking' page.")
+        return
+
+    rag_index = st.session_state["rag_index"]
+    candidate_choice = st.selectbox(
+        "Filter to candidate (optional)", ["All candidates"] + get_candidate_names_from_index(rag_index)
+    )
+    question = st.text_input("Enter your question (e.g., 'Who has Docker experience?')")
+
+    if st.button("Ask"):
+        if not question.strip():
+            st.warning("Enter a question.")
+            return
+
+        candidate_filter = None if candidate_choice == "All candidates" else candidate_choice
+        retrieved = retrieve_topk(
+            question,
+            rag_index,
+            top_k=settings["top_k_chat"],
+            candidate_filter=candidate_filter,
+        )
+
+        if USE_OLLAMA and cached_ollama_client() is not None:
+            answer = llm_generate_answer(question, retrieved)
+        else:
+            answer = extractive_answer(question, retrieved)
+
+        st.markdown("### Answer")
+        st.write(answer)
+        st.markdown("### Retrieved Evidence")
+        if not retrieved:
+            st.info("No relevant evidence found.")
+        for r in retrieved:
+            with st.expander(f"{r['candidate_name']} — {r['filename']} | score {r['score']:.3f}"):
+                st.text(r["chunk_text"][:1200])
+
+
+def render_ats_insights_page(settings: Dict[str, object]) -> None:
+    st.header("ATS Insights — LLM preferred, heuristic fallback")
+    if "resumes" not in st.session_state or "jd_text" not in st.session_state:
+        st.info("Upload and save resumes on 'Upload' and build index on 'Ranking' first.")
+        return
+
+    jd_text = st.session_state["jd_text"]
+    resumes = st.session_state["resumes"]
+    rag_index = st.session_state.get("rag_index")
+
+    if st.button("Run ATS evaluation for all resumes (LLM if enabled)"):
+        with st.spinner("Evaluating..."):
+            st.session_state["analyses"] = run_ats_evaluation(jd_text, resumes, rag_index, settings["use_llm_for_ats"])
+        st.success("ATS evaluation complete. Scroll below for results.")
+
+    if "analyses" in st.session_state:
+        st.subheader("ATS Results")
+        for idx, analysis in enumerate(st.session_state["analyses"], start=1):
+            cols = st.columns([1, 1, 2])
+            cols[0].metric("Rank", f"{idx}")
+            cols[1].metric("ATS Score", f"{analysis['ats_score']:.1f}")
+            cols[2].markdown(f"**{analysis['name']}** — `{analysis['filename']}`")
+            with st.expander("Details & Recommendations"):
+                st.markdown("**Section scores**")
+                st.json(analysis.get("section_scores", {}))
+                st.markdown("**Issues**")
+                if analysis.get("issues"):
+                    for issue in analysis["issues"]:
+                        st.write(f"- {issue}")
+                else:
+                    st.write("No major issues detected.")
+                st.markdown("**Recommendations**")
+                if analysis.get("recommendations"):
+                    for recommendation in analysis["recommendations"]:
+                        st.write(f"- {recommendation}")
+                else:
+                    st.write("No recommendations.")
+                if analysis.get("short_summary"):
+                    st.markdown("**LLM Short summary**")
+                    st.write(analysis["short_summary"][:800])
+                with st.expander("Preview resume (first 2000 chars)"):
+                    text_preview = next((text for (fn, text) in resumes if fn == analysis["filename"]), "")
+                    st.code(text_preview[:2000])
+    else:
+        st.info("No ATS results yet. Click 'Run ATS evaluation' to start.")
+
+
+def main() -> None:
+    st.set_page_config(page_title="Resume_Ranker_Contextual_Chatbot_ATS", layout="wide")
+    st.title("Resume Ranker + Contextual Chatbot & ATS")
+
+    page = st.sidebar.radio("Navigate", ["Upload", "Ranking", "Chatbot", "ATS Insights"], index=0)
+    settings = render_sidebar()
+
+    if page == "Upload":
+        render_upload_page()
+    elif page == "Ranking":
+        render_ranking_page(settings)
+    elif page == "Chatbot":
+        render_chatbot_page(settings)
+    elif page == "ATS Insights":
+        render_ats_insights_page(settings)
+
+    if settings["show_debug"]:
+        st.sidebar.markdown("## Debug Info")
+        st.sidebar.write(
+            {
+                "ollama_installed": USE_OLLAMA,
+                "ollama_client": bool(cached_ollama_client()) if USE_OLLAMA else False,
+                "session_keys": list(st.session_state.keys()),
+            }
+        )
+
+    st.markdown("---")
+    st.caption(
+        "Built with Streamlit • Embeddings: sentence-transformers • Fuzzy headings via thefuzz • Optional LLM: Ollama (local)."
+    )
+
+
+if __name__ == "__main__":
+    main()
 
 page = st.sidebar.radio(
     "Navigate", ["Upload", "Ranking", "Chatbot", "ATS Insights"], index=0
