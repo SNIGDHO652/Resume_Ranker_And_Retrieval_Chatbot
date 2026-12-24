@@ -1,0 +1,28 @@
+{
+  "dataset": "6 synthetic short resumes, 3 jobs, 3 questions",
+  "repeats": 5,
+  "mode": "warmed Python MiniLM, no Ollama",
+  "device": "cpu",
+  "threads": 4,
+  "python": "3.12.16",
+  "sentence_transformers": "5.2.0",
+  "top1_accuracy": 1.0,
+  "retrieval_hit_at_3": 1.0,
+  "milliseconds": {
+    "ranking": {
+      "n": 15,
+      "p50": 657.2,
+      "p95": 800.34
+    },
+    "index": {
+      "n": 5,
+      "p50": 30.21,
+      "p95": 99.71
+    },
+    "retrieval": {
+      "n": 15,
+      "p50": 8.94,
+      "p95": 10.38
+    }
+  }
+}

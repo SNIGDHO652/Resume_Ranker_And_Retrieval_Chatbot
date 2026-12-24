@@ -1,0 +1,15 @@
+.codex/
+__pycache__/
+*.pyc
+.venv/
+.env*
+.streamlit/secrets.toml
+data/
+review*.json
+node_modules/
+dist/
+.wrangler/
+.dev.vars*
+test-results/
+weights.json
+web/wrangler.github.json

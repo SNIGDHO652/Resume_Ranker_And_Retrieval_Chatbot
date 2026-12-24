@@ -1,0 +1,7 @@
+PDF.js 5.4.624 (pdfjs-dist) Apache-2.0
+Transformers.js 3.8.1 (Hugging Face) Apache-2.0
+ONNX Runtime Web 1.22.0-dev.20250409-89f8206ba4 (Microsoft) MIT
+MiniLM model and tokenizer from https://huggingface.co/Xenova/all-MiniLM-L6-v2
+revision 751bff37182d3f1213fa05d7196b954e230abad9 (Apache-2.0).
+Base https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2
+See the accompanying Apache and MIT licenses.
