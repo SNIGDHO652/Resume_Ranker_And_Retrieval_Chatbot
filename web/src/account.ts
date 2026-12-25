@@ -28,11 +28,14 @@ export async function api(path: string, body?: unknown, owner?: string) {
   return readAccountResponse(response);
 }
 export const profile = (): Promise<Profile> => api("profile");
-export type Flow = "send" | "verify" | "logout" | "delete" | "enroll" | "link" | "remove";
-export async function action(flow: Flow, phone: string, code: string) {
-  if (flow === "send") return api("otp/request", { phone: phone.replace(/[\s()\-]/g, "") });
+export type Flow =
+  "verify" | "logout" | "delete" | "enroll" | "link" | "remove";
+export async function action(
+  flow: Flow,
+  credentials?: { username: string; password: string; code: string },
+) {
   if (flow === "verify") {
-    const result = await api("otp/verify", { code });
+    const result = await api("otp/verify", credentials);
     if (!result.passkeyRequired) return result;
     const credential = await startAuthentication({
       optionsJSON: result.options,

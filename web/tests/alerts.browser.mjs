@@ -24,7 +24,11 @@ try {
   await click("Dismiss limit notification");
   await expect(alert).toHaveCount(0);
   await click("New review");
-  await page.getByLabel("Mobile number").fill("+1 202 555 0143");
+  await page.getByLabel("Username", { exact: true }).fill("trial");
+  await page
+    .getByLabel("Password", { exact: true })
+    .fill("Test-only passphrase");
+
   for (const [quota, phrase] of [
     ["D1_READ", "daily read"],
     ["D1_WRITE", "daily write"],
@@ -32,21 +36,23 @@ try {
     ["PG_STORAGE", "storage limit"],
   ]) {
     await page.route(
-      "**/api/otp/request",
+      "**/api/otp/verify",
       (route) => route.fulfill({ status: 503, json: { quota } }),
       { times: 1 },
     );
-    await click("Send code");
+    await page.getByLabel("Authenticator code", { exact: true }).fill("123456");
+    await click("Sign in");
     await expect(alert).toContainText(phrase);
     await expect(alert).toBeInViewport();
     if (quota === "D1_STORAGE")
       await expect(alert).toContainText("no daily reset");
     await click("Dismiss limit notification");
   }
-  await page.route("**/api/otp/request", (route) =>
+  await page.route("**/api/otp/verify", (route) =>
     route.fulfill({ status: 429, json: { error: "Too many attempts." } }),
   );
-  await click("Send code");
+  await page.getByLabel("Authenticator code", { exact: true }).fill("123456");
+  await click("Sign in");
   await expect(alert).toHaveText("Too many attempts.");
   await expect(page.locator(".quota-banner")).toHaveCount(0);
   console.log(

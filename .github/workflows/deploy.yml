@@ -42,7 +42,7 @@ jobs:
       - run: python -m pip install -r server/requirements.txt
         working-directory: .
       - run: ./node_modules/.bin/playwright install --with-deps chromium
-      - name: Check SMS codes, passkeys, saved files and retrieval in Chromium
+      - name: Check authenticator codes, passkeys, saved files and retrieval in Chromium
         working-directory: .
         run: bash checks/browser.sh
 

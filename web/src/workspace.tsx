@@ -1,3 +1,4 @@
+import Access from "./access";
 import { QuotaError, quotaAdvice } from "../shared/quota.mjs";
 import Saved from "./saved";
 import {
@@ -111,22 +112,6 @@ export default function Workspace() {
       </div>
     );
   }
-  const [phone, setPhone] = useState("");
-  const [retryAt, setRetryAt] = useState(0);
-  const [seconds, setSeconds] = useState(0);
-  useEffect(() => {
-    if (!retryAt) return;
-    const update = () => {
-      const left = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
-      setSeconds(left);
-      if (!left) setRetryAt(0);
-    };
-    update();
-    const timer = window.setInterval(update, 1000);
-    return () => window.clearInterval(timer);
-  }, [retryAt]);
-  const [sent, setSent] = useState(false),
-    [code, setCode] = useState("");
   const [savedIds, chooseSaved] = useState<string[]>([]);
   const [refresh, updateSaved] = useState(0);
   function report(err: unknown) {
@@ -185,42 +170,38 @@ export default function Workspace() {
       return null;
     }
   }
+  function signedIn(result: Profile, recovered: boolean) {
+    generation.current++;
+    setQuota(null);
+    sync(result);
+    channel.current?.postMessage("refresh");
+    if (modal === "replace" || recovered) {
+      T(3);
+      M("");
+      if (recovered)
+        W(
+          "Recovery code used. If you lost your device, replace your authenticator below within five minutes.",
+        );
+    } else {
+      D("");
+      M("upload");
+    }
+  }
   async function authenticate(flow: Flow) {
     if (pending) return;
     setPending(true);
     W("");
     generation.current++;
     try {
-      if (flow === "send" && !/^\+[1-9][0-9]{7,14}$/.test(phone.replace(/\s/g, ""))) {
-        W("Use +, your country code and your mobile number.");
-        return;
-      }
-      const result = await action(flow, phone, code);
-      if (flow === "send") {
-        setRetryAt(Date.now() + 60000);
-        setSeconds(60);
-        setSent(true);
-        setCode("");
-        return;
-      }
-      setSent(false);
-      setCode("");
+      const result = await action(flow);
       generation.current++;
       setQuota(null);
       sync(result);
       channel.current?.postMessage("refresh");
-      setPhone("");
-      if (flow === "enroll" || flow === "link" || flow === "remove") {
-        T(3);
-        return;
-      }
-      if (result.active) {
-        D("");
-        M("upload");
-      } else reset();
+      if (result.active) T(3);
+      else reset();
     } catch (err) {
-      if (err instanceof QuotaError) setQuota(err);
-      else W(err instanceof Error ? err.message : "Please retry.");
+      report(err);
     } finally {
       setPending(false);
     }
@@ -277,11 +258,8 @@ export default function Workspace() {
     return () => window.removeEventListener("keydown", esc);
   }, [busy, pending]);
   function reset() {
-    setSent(false);
-    setCode("");
     chooseSaved([]);
     stop();
-    setPhone("");
     F(samples);
     J(sampleJD);
     D(sampleJD);
@@ -966,7 +944,7 @@ export default function Workspace() {
               <p>
                 {active
                   ? "Signed in as " + auth.name + ". "
-                  : "Sign in by SMS. "}
+                  : "Sign in with your password and authenticator. "}
                 Clear review removes the local copy. Open New review or Edit
                 review to delete saved files. Profile deletion also deletes all
                 saved resumes.
@@ -974,14 +952,35 @@ export default function Workspace() {
               {active && (
                 <>
                   <h3>Account protection</h3>
+                  <p>
+                    New phone or lost recovery codes? Sign in again before
+                    replacing your authenticator.
+                  </p>
+                  <button
+                    className="soft"
+                    disabled={pending}
+                    onClick={() => {
+                      W("");
+                      M("replace");
+                    }}
+                  >
+                    Replace authenticator
+                  </button>
                   {auth.passkey ? (
                     <>
-                      <p>SMS code and passkey required at login.</p>
+                      <p>
+                        Password, authenticator code and passkey required at
+                        login.
+                      </p>
                       <button
                         disabled={pending}
                         className="soft"
                         onClick={() => {
-                          if (confirm("Switch back to SMS alone? Confirm with your passkey. This also signs out your other sessions."))
+                          if (
+                            confirm(
+                              "Keep your password and authenticator and turn off the extra passkey? Confirm with your passkey. This also signs out your other sessions.",
+                            )
+                          )
                             authenticate("remove");
                         }}
                       >
@@ -991,8 +990,9 @@ export default function Workspace() {
                   ) : (
                     <>
                       <p>
-                        Passkeys are optional. If enabled, you’ll need your passkey after
-                        each SMS code, including to turn it off. Keep a synced backup.
+                        Passkeys are optional. If enabled, you’ll need your
+                        passkey after each authenticator or recovery code,
+                        including to turn it off. Keep a synced backup.
                       </p>
                       <div className="row">
                         <button
@@ -1107,86 +1107,17 @@ export default function Workspace() {
                   </blockquote>
                 ))}
               </>
-            ) : modal === "account" ? (
-              <>
-                <small>Personal workspace</small>
-                <h2>{sent ? "Check your messages" : "Continue with SMS"}</h2>
-                <p>
-                  {sent
-                    ? "Enter the six-digit code sent to the number ending in " + phone.replace(/\D/g, "").slice(-4) + " within five minutes. Never share it."
-                    : auth.signup === false
-                      ? "Existing accounts only."
-                      : "Sign up or log in with a one-time SMS code. Include your country code."}
-                </p>
-                <form
-                  className="signup"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    authenticate(sent ? "verify" : "send");
-                  }}
-                >
-                  {sent ? (
-                    <label>
-                      Verification code
-                      <input
-                        autoFocus
-                        required
-                        inputMode="numeric"
-                        pattern="[0-9]{6}"
-                        maxLength={6}
-                        autoComplete="one-time-code"
-                        value={code}
-                        onChange={(e) => setCode(e.target.value)}
-                      />
-                    </label>
-                  ) : (
-                    <label>
-                      Mobile number
-                      <input
-                        autoFocus
-                        type="tel"
-                        disabled={pending}
-                        required
-                        autoComplete="tel"
-                        title="Start with + and your country code"
-                        pattern={'[+][1-9][0-9 ]{7,20}'}
-                        maxLength={22}
-                        value={phone}
-                        placeholder="+91 98765 43210"
-                        onChange={(e) => setPhone(e.target.value)}
-                      />
-                    </label>
-                  )}
-                  <button className="primary" disabled={pending}>
-                    {pending
-                      ? "Please wait…"
-                      : sent
-                        ? "Verify and continue"
-                        : "Send code"}
-                  </button>
-                  {sent && (
-                    <div className="row">
-                      <button type="button" disabled={pending || seconds > 0}
-                        onClick={() => authenticate("send")}>
-                        {seconds ? "Resend in " + seconds + "s" : "Resend SMS"}
-                      </button>
-                      <button type="button" disabled={pending}
-                        onClick={() => {
-                          setSent(false);
-                          setCode("");
-                          W("");
-                        }}>
-                        Change number
-                      </button>
-                    </div>
-                  )}
-                  <p className="fine">
-                    {sent
-                      ? "If you enabled a passkey, you’ll confirm it after the SMS code."
-                      : "By selecting Send code, you agree to receive an SMS for this sign-in. Message and data rates may apply. Passkeys are optional in Settings."}
-                  </p>
-                </form>
-              </>
+            ) : modal === "account" || modal === "replace" ? (
+              <Access
+                key={modal}
+                signup={auth.signup !== false}
+                replace={modal === "replace"}
+                pending={pending}
+                lock={setPending}
+                report={report}
+                clear={() => W("")}
+                success={signedIn}
+              />
             ) : (
               <>
                 <small>Encrypted storage</small>

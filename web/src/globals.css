@@ -697,3 +697,57 @@ main > .quota-banner {
 .signup .fine {
   line-height: 1.5;
 }
+.access small,
+.access .saved-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.access .inline-link,
+.access summary {
+  color: #136953;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.access .pairing {
+  width: min(240px, 100%);
+  justify-self: center;
+  border: 1px solid #d2e2dd;
+  border-radius: 12px;
+  image-rendering: pixelated;
+}
+.access .manual-key {
+  display: block;
+  overflow-wrap: anywhere;
+  padding: 10px;
+  background: #ecf5f1;
+  user-select: all;
+}
+.access .backups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px;
+  padding: 14px;
+  background: #eef5f2;
+  border-radius: 10px;
+  font-size: 14px;
+}
+.access .saved-check input {
+  width: auto;
+  margin: 0;
+  accent-color: #166759;
+}
+.access .signup {
+  grid-template-columns: minmax(0, 1fr);
+}
+.access .signup label {
+  font-weight: 560;
+}
+.access .signup input {
+  font-weight: 400;
+}
+.access .signup input:focus-visible {
+  outline: 2px solid #17776a;
+  outline-offset: 2px;
+}

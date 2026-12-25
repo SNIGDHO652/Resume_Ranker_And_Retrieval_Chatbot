@@ -1,9 +1,10 @@
-"""SMS verification, server-side sessions and WebAuthn step-up."""
+"""Authenticator verification, server-side sessions and WebAuthn step-up."""
 
 import base64, hmac, json, os, secrets
 from urllib.parse import urlsplit
 import webauthn
-from . import sms
+from . import factors
+from .storage import Authenticator
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
     ResidentKeyRequirement,
@@ -32,7 +33,7 @@ TTL = 8 * 3600
 RP = urlsplit(ORIGIN).hostname
 PREFIX = "local-" if LOCAL else "__Host-"
 SID = PREFIX + "rr2"
-FLOW = PREFIX + "rr2-code"
+FLOW = PREFIX + "rr-totp"
 
 
 def cookie(res, key, value, ttl):
@@ -92,12 +93,21 @@ def issue(req, res, db, user):
     return details(user, login)
 
 
-class Destination(BaseModel):
-    phone: str = Field(pattern=sms.PHONE, max_length=16)
+class Credentials(BaseModel):
+    username: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{2,39}$", max_length=40)
+    password: str = Field(min_length=15, max_length=128)
+
+
+class Password(BaseModel):
+    password: str = Field(min_length=15, max_length=128)
 
 
 class Code(BaseModel):
     code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class Signin(Credentials):
+    code: str = Field(pattern=r"^([0-9]{6}|[0-9a-fA-F]{20})$")
 
 
 class Proof(BaseModel):
@@ -114,71 +124,121 @@ def profile(request: Request):
         return details(user, login)
 
 
-@router.post("/otp/request")
-def send(data: Destination, request: Request, response: Response):
-    phone = data.phone
-    eid = mac("phone", phone)
-    ip = request.headers.get("x-rr-ip", "local")
-    throttle("ip:" + ip, 10, 600)
-    throttle("minute:" + eid, 1, 60)
-    throttle("sms:" + eid, 5, 3600)
-    raw = secrets.token_urlsafe(32)
-    flow_id = mac("flow", raw)
-    permitted = sms.recipients()
-    with Session.begin() as db:
-        clean(db)
-        allowed = ("*" in permitted or phone in permitted) and (
-            signups()
-            or bool(db.scalar(select(Account.id).where(Account.identity_id == eid)))
-        )
-        previous = db.scalar(
-            select(Flow).where(Flow.identity_id == eid).with_for_update()
-        )
-        if previous:
-            if previous.expires > now() + 240:
-                raise HTTPException(
-                    429, "Wait one minute before requesting another code."
-                )
-            db.delete(previous)
-            db.flush()
-        db.add(
-            Flow(
-                id=flow_id,
-                identity_id=eid,
-                alias=encrypt(("•••• " + phone[-4:]).encode(), eid),
-                proof=None,
-                expires=now() + 300,
-            )
-        )
-    if allowed:
-        try:
-            # Reserve before contacting the provider. No automatic retries on timeout.
-            try:
-                throttle("sms-budget", int(os.getenv("DAILY_SMS_CAP", "10")), 86400)
-            except HTTPException as exc:
-                if exc.status_code != 429:
-                    raise
-                raise HTTPException(
-                    429, "Daily SMS limit reached. Try again after midnight UTC."
-                ) from None
-            sid = sms.start(phone)
-            with Session.begin() as db:
-                record = db.get(Flow, flow_id, with_for_update=True)
-                if not record or record.expires <= now():
-                    raise invalid()
-                record.proof = sid
-        except HTTPException:
-            with Session.begin() as db:
-                db.execute(delete(Flow).where(Flow.id == flow_id))
-            raise
-    cookie(response, FLOW, raw, 300)
-    return {"sent": True}
-
-
 def invalid():
     return HTTPException(
-        401, "Verification failed or expired. Try again or request a new code."
+        401,
+        "Details invalid, expired or already used. Check your clock and try a fresh code.",
     )
+
+
+def identity(name):
+    return mac("username", name.lower())
+
+
+def check_rate(request, action, maximum):
+    throttle(action + ":" + request.headers.get("x-rr-ip", "local"), maximum, 600)
+
+
+def stage(db, response, name, password_hash, session=None):
+    raw = secrets.token_urlsafe(32)
+    flow_id = mac("flow", raw)
+    seed, codes, qr = factors.provision(name)
+    # New enrollment is tied to this exact browser, not a public name.
+    payload = dict(
+        name=name,
+        password=password_hash,
+        seed=seed,
+        recovery=factors.hash_codes(identity(name), codes),
+        session=session,
+    )
+    db.add(
+        Flow(
+            id=flow_id,
+            identity_id=mac("enrollment", raw),
+            alias=encrypt(json.dumps(payload).encode(), "setup:" + flow_id),
+            proof="setup",
+            expires=now() + 600,
+        )
+    )
+    cookie(response, FLOW, raw, 600)
+    return dict(key=seed, qr=qr, recovery=codes)
+
+
+@router.post("/otp/setup")
+def setup(data: Credentials, request: Request, response: Response):
+    check_rate(request, "setup", 10)
+    if not signups():
+        raise HTTPException(403, "New accounts are currently disabled.")
+    if (
+        len(data.password.strip()) < 15
+        or len(set(data.password)) < 4
+        or data.username.lower() == data.password.lower()
+    ):
+        raise HTTPException(
+            422, "Choose a unique passphrase of at least 15 characters."
+        )
+    with Session.begin() as db:
+        clean(db)
+        if db.scalar(
+            select(Account.id).where(Account.identity_id == identity(data.username))
+        ):
+            raise HTTPException(409, "Username unavailable. Choose another or sign in.")
+        return stage(db, response, data.username, factors.hash_password(data.password))
+
+
+@router.post("/otp/replace")
+def replace(data: Password, request: Request, response: Response):
+    check_rate(request, "replace", 5)
+    with Session.begin() as db:
+        login, user = authenticated(request, db, True)
+        factor = db.get(Authenticator, user.id)
+        if not factor or not factors.password_ok(factor.password_hash, data.password):
+            raise invalid()
+        return stage(
+            db, response, details(user, login)["name"], factor.password_hash, login.id
+        )
+
+
+@router.post("/otp/confirm")
+def confirm(data: Code, request: Request, response: Response):
+    check_rate(request, "confirm", 25)
+    with Session.begin() as db:
+        f = flow(request, db)
+        if not f or f.proof != "setup":
+            raise invalid()
+        payload = json.loads(decrypt(f.alias, "setup:" + f.id))
+        step = factors.match(payload["seed"], data.code, now(), -1)
+        if step is None:
+            f.attempts += 1
+            if f.attempts >= 5:
+                db.delete(f)
+        else:
+            eid = identity(payload["name"])
+            if payload["session"]:
+                login, user = authenticated(request, db, True)
+                if login.id != payload["session"] or user.identity_id != eid:
+                    raise invalid()
+                factor = db.get(Authenticator, user.id, with_for_update=True)
+                if not factor:
+                    raise invalid()
+                db.execute(delete(Login).where(Login.owner == user.id))
+                db.execute(delete(Flow).where(Flow.identity_id == eid))
+            else:
+                if not signups():
+                    raise HTTPException(403, "New accounts are disabled.")
+                user = Account(
+                    identity_id=eid, alias=encrypt(payload["name"].encode(), eid)
+                )
+                db.add(user)
+                db.flush()
+                factor = Authenticator(owner=user.id, password_hash=payload["password"])
+                db.add(factor)
+            factor.seed = encrypt(payload["seed"].encode(), "totp:" + user.id)
+            factor.last_step = step
+            factor.recovery = json.dumps(payload["recovery"])
+            db.delete(f)
+            return issue(request, response, db, user)
+    raise invalid()
 
 
 def flow(req, db):
@@ -197,41 +257,51 @@ def auth_options():
 
 
 @router.post("/otp/verify")
-def verify(data: Code, request: Request, response: Response):
-    throttle("verify:" + request.headers.get("x-rr-ip", "local"), 30, 600)
+def verify(data: Signin, request: Request, response: Response):
+    check_rate(request, "signin", 30)
+    eid = identity(data.username)
+    throttle("login-name:" + eid, 10, 600)
     with Session.begin() as db:
-        f = flow(request, db)
-        if not f or not f.proof:
-            raise invalid()
-        verified = sms.check(f.proof, data.code)
+        user = db.scalar(
+            select(Account).where(Account.identity_id == eid).with_for_update()
+        )
+        factor = db.get(Authenticator, user.id, with_for_update=True) if user else None
         if (
-            not verified
-            or not hmac.compare_digest(f.identity_id, mac("phone", verified))
-            or f.expires <= now()
-        ):
-            f.attempts += 1
-            if f.attempts >= 5:
-                db.delete(f)
-        else:
-            f.proof = None
-            user = db.scalar(
-                select(Account)
-                .where(Account.identity_id == f.identity_id)
-                .with_for_update()
+            not factors.password_ok(
+                factor.password_hash if factor else factors.DUMMY, data.password
             )
-            if not user:
-                if not signups():
-                    raise invalid()
-                user = Account(identity_id=f.identity_id, alias=f.alias)
-                db.add(user)
-                db.flush()
-            if user.credential:
-                f.challenge, options = auth_options()
-                f.expires = min(f.expires, now() + 180)
-                return {"passkeyRequired": True, "options": options}
-            db.delete(f)
-            return issue(request, response, db, user)
-    raise invalid()
+            or not factor
+        ):
+            raise invalid()
+        if len(data.code) == 6:
+            seed = decrypt(factor.seed, "totp:" + user.id).decode()
+            step = factors.match(seed, data.code, now(), factor.last_step)
+            if step is None:
+                raise invalid()
+            factor.last_step = step
+        else:
+            remaining = json.loads(factor.recovery)
+            digest = factors.hash_codes(eid, [data.code.lower()])[0]
+            if not any(hmac.compare_digest(digest, d) for d in remaining):
+                raise invalid()
+            remaining.remove(digest)
+            factor.recovery = json.dumps(remaining)
+        if user.credential:
+            db.execute(delete(Flow).where(Flow.identity_id == eid))
+            raw = secrets.token_urlsafe(32)
+            challenge, options = auth_options()
+            db.add(
+                Flow(
+                    id=mac("flow", raw),
+                    identity_id=eid,
+                    alias=user.alias,
+                    challenge=challenge,
+                    expires=now() + 180,
+                )
+            )
+            cookie(response, FLOW, raw, 180)
+            return {"passkeyRequired": True, "options": options}
+        return issue(request, response, db, user)
 
 
 def assertion(proof, challenge, key, counter):

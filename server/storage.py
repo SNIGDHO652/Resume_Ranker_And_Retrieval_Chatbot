@@ -101,6 +101,19 @@ class Account(Base):
     created = Column(BigInteger, default=now)
 
 
+class Authenticator(Base):
+    """Additive table, so older accounts are never matched by a new username."""
+
+    __tablename__ = "rr_authenticators"
+    owner = Column(
+        String, ForeignKey("rr_accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    password_hash = Column(String, nullable=False)
+    seed = Column(LargeBinary, nullable=False)
+    last_step = Column(BigInteger, nullable=False)
+    recovery = Column(String, nullable=False)
+
+
 class Flow(Base):
     __tablename__ = "rr_auth_flows"
     id = Column(String, primary_key=True)

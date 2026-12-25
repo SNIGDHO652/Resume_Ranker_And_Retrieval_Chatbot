@@ -7,7 +7,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.exceptions import RequestValidationError
 from starlette.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
-from . import auth, vault, sms
+from . import auth, vault
 from .storage import ORIGIN, EDGE, engine, Session, Base, clean
 
 
@@ -27,8 +27,6 @@ async def sweep():
 
 @asynccontextmanager
 async def lifespan(app):
-    if not auth.LOCAL:
-        sms.validate_config()
     app.state.uploads = asyncio.Semaphore(2)
     Base.metadata.create_all(engine)
     prune()
@@ -109,7 +107,7 @@ async def exception(req, exc):
 
 @app.exception_handler(RequestValidationError)
 async def validation(req, exc):
-    return fail(422, "Check the international phone number, code or document format.")
+    return fail(422, "Check the username, password, code or document format.")
 
 
 @app.exception_handler(IntegrityError)
