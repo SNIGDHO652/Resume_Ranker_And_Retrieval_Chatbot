@@ -24,27 +24,29 @@ try {
   await click("Dismiss limit notification");
   await expect(alert).toHaveCount(0);
   await click("New review");
+  await page.getByLabel("Email address").fill("reviewer@example.org");
   for (const [quota, phrase] of [
     ["D1_READ", "daily read"],
     ["D1_WRITE", "daily write"],
     ["D1_STORAGE", "storage limit"],
+    ["PG_STORAGE", "storage limit"],
   ]) {
     await page.route(
-      "**/api/login/options",
+      "**/api/otp/request",
       (route) => route.fulfill({ status: 503, json: { quota } }),
       { times: 1 },
     );
-    await click("Log in with passkey");
+    await click("Send code");
     await expect(alert).toContainText(phrase);
     await expect(alert).toBeInViewport();
     if (quota === "D1_STORAGE")
       await expect(alert).toContainText("no daily reset");
     await click("Dismiss limit notification");
   }
-  await page.route("**/api/login/options", (route) =>
+  await page.route("**/api/otp/request", (route) =>
     route.fulfill({ status: 429, json: { error: "Too many attempts." } }),
   );
-  await click("Log in with passkey");
+  await click("Send code");
   await expect(alert).toHaveText("Too many attempts.");
   await expect(page.locator(".quota-banner")).toHaveCount(0);
   console.log(

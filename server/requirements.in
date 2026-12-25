@@ -1,0 +1,9 @@
+fastapi>=0.120,<1
+uvicorn>=0.35,<1
+sqlalchemy>=2.0.43,<2.1
+psycopg[binary]>=3.2,<4
+cryptography>=46
+httpx>=0.28,<1
+langgraph>=1.0,<2
+email-validator>=2.3,<3
+webauthn>=2.7,<3

@@ -20,6 +20,7 @@ export function d1Limit(error) {
 }
 
 const labels = {
+  PG_STORAGE: "Resume database storage limit reached",
   WORKERS_REQUESTS: "Cloudflare Workers daily request limit reached",
   D1_READ: "Cloudflare D1 daily read limit reached",
   D1_WRITE: "Cloudflare D1 daily write limit reached",
@@ -30,10 +31,9 @@ export class QuotaError extends Error {
   constructor(code, now = Date.now()) {
     super(labels[code]);
     this.code = code;
-    this.resetAt =
-      code === "D1_STORAGE"
-        ? null
-        : (Math.floor(now / 86400000) + 1) * 86400000;
+    this.resetAt = code.endsWith("_STORAGE")
+      ? null
+      : (Math.floor(now / 86400000) + 1) * 86400000;
   }
 }
 

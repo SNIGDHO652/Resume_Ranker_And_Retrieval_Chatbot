@@ -1,5 +1,13 @@
 import { QuotaError, quotaAdvice } from "../shared/quota.mjs";
-import { action, profile, type Profile } from "./account";
+import Saved from "./saved";
+import {
+  action,
+  api,
+  encodeFile,
+  profile,
+  type Flow,
+  type Profile,
+} from "./account";
 import { useState, useRef, useEffect } from "react";
 import {
   TriangleAlert,
@@ -42,6 +50,7 @@ type Reply = {
   q: string;
   hits: { id: string; name: string; selected: Row[] }[];
   failed: boolean;
+  trace?: string[];
   ms: number;
   scope: string;
 };
@@ -103,6 +112,14 @@ export default function Workspace() {
     );
   }
   const [displayName, setName] = useState("");
+  const [sent, setSent] = useState(false),
+    [code, setCode] = useState("");
+  const [savedIds, chooseSaved] = useState<string[]>([]);
+  const [refresh, updateSaved] = useState(0);
+  function report(err: unknown) {
+    if (err instanceof QuotaError) setQuota(err);
+    else W(err instanceof Error ? err.message : "Please retry.");
+  }
   const [pending, setPending] = useState(false);
   const identity = useRef<string | undefined>(undefined);
   const generation = useRef(0);
@@ -155,20 +172,29 @@ export default function Workspace() {
       return null;
     }
   }
-  async function authenticate(
-    flow: "login" | "register" | "logout" | "delete",
-  ) {
+  async function authenticate(flow: Flow) {
     if (pending) return;
     setPending(true);
     W("");
     generation.current++;
     try {
-      const result = await action(flow, displayName);
+      const result = await action(flow, displayName, code);
+      if (flow === "send") {
+        setSent(true);
+        setCode("");
+        return;
+      }
+      setSent(false);
+      setCode("");
       generation.current++;
       setQuota(null);
       sync(result);
       channel.current?.postMessage("refresh");
       setName("");
+      if (flow === "enroll" || flow === "link") {
+        T(3);
+        return;
+      }
       if (result.active) {
         D("");
         M("upload");
@@ -232,6 +258,9 @@ export default function Workspace() {
     return () => window.removeEventListener("keydown", esc);
   }, [busy, pending]);
   function reset() {
+    setSent(false);
+    setCode("");
+    chooseSaved([]);
     stop();
     setName("");
     F(samples);
@@ -264,7 +293,9 @@ export default function Workspace() {
     };
     timer.current = setTimeout(fail, 120000);
     w.onerror = fail;
-    w.onmessage = ({ data: r }) => {
+    const revision = epoch.current;
+    const started = performance.now();
+    w.onmessage = async ({ data: r }) => {
       if (r.status) {
         B(r.status);
         return;
@@ -276,6 +307,56 @@ export default function Workspace() {
         W(r.error);
         stop();
         return;
+      }
+      const batch = action.files || docs;
+      if (
+        batch !== samples &&
+        batch.length &&
+        !batch[0].id.startsWith("example-")
+      ) {
+        B("Verifying saved evidence…");
+        try {
+          if (action.type === "index") {
+            const semantic =
+              r.device === "Keywords"
+                ? {}
+                : Object.fromEntries(
+                    r.ranked.map((v: Result) => [v.id, v.features[1]]),
+                  );
+            const result = await api("rank", {
+              ids: batch.map((v: Doc) => v.id),
+              role: action.jd,
+              semantic,
+              weights: action.model?.weights,
+            });
+            r.ranked = result.ranked.map((v: Result) => ({
+              ...r.ranked.find((x: Result) => x.id === v.id),
+              ...v,
+            }));
+          } else {
+            const ids = batch
+              .filter((v: Doc) => !action.id || v.id === action.id)
+              .map((v: Doc) => v.id);
+            const result = await api("ask", {
+              ids,
+              question: action.question,
+              semantic: r.semantic || {},
+            });
+            r.hits = result.hits;
+            r.trace = result.trace;
+            delete r.semantic;
+          }
+          if (revision !== epoch.current) return;
+          r.ms = performance.now() - started;
+          B("");
+        } catch (e) {
+          if (revision === epoch.current) {
+            stop();
+            B("");
+            report(e);
+          }
+          return;
+        }
       }
       done(r);
     };
@@ -323,9 +404,10 @@ export default function Workspace() {
   async function save() {
     if (busy) return;
     if (!draft.trim()) return W("Enter role requirements.");
-    if (!files.length && demo) return W("Select at least one resume.");
+    if (!files.length && !savedIds.length && demo)
+      return W("Select at least one resume.");
     if (
-      files.length > 40 ||
+      files.length + savedIds.length > 40 ||
       files.reduce((s, f) => s + f.size, 0) > 40 * 1024 * 1024
     )
       return W("Use up to 40 files and 40 MB per batch.");
@@ -343,20 +425,38 @@ export default function Workspace() {
       B("Reading documents on this device…");
       const start = performance.now(),
         read = await import(/* @vite-ignore */ String("/read.mjs"));
+      if (rev !== epoch.current) return;
       const next: Doc[] = [];
+      let bytes = files.reduce((n, f) => n + f.size, 0);
+      for (const id of savedIds) {
+        const entry = await api("resumes/" + id, undefined, auth.id);
+        if (rev !== epoch.current) return;
+        bytes += entry.size;
+        if (bytes > 40 * 1024 * 1024)
+          throw Error("Use at most 40 MB per review.");
+        next.push({ name: entry.name, text: entry.text, id: entry.id });
+      }
       for (const [i, f] of files.entries()) {
         const text = await read.readFile(f);
         if (!text || text.length > 100000)
           throw Error(
             "Use readable text PDFs or TXT files up to 100,000 characters each. Scan-only pages need OCR first.",
           );
-        next.push({
-          name: f.name.replace(/\.(pdf|txt)$/i, "") + " · " + (i + 1),
-          id: crypto.randomUUID(),
-          text,
-        });
+        if (rev !== epoch.current) return;
+        const name = f.name.replace(/\.(pdf|txt)$/i, "") + " · " + (i + 1);
+        B("Encrypting and saving " + (i + 1) + " of " + files.length + "…");
+        const data = await encodeFile(f);
+        if (rev !== epoch.current) return;
+        const stored = await api(
+          "resumes",
+          { name, text, data, pdf: /\.pdf$/i.test(f.name) },
+          auth.id,
+        );
+        if (rev !== epoch.current) return;
+        next.push({ name, text, id: stored.id });
+        updateSaved((n) => n + 1);
       }
-      if (rev === epoch.current)
+      if (rev === epoch.current) {
         await analyze(
           next.length ? next : docs,
           draft,
@@ -364,8 +464,10 @@ export default function Workspace() {
           model,
           performance.now() - start,
         );
+      }
     } catch (e: any) {
-      W(e.message);
+      if (rev !== epoch.current) return;
+      report(e);
       B("");
     } finally {
       if (rev === epoch.current && !timer.current) B("");
@@ -406,6 +508,7 @@ export default function Workspace() {
       );
   }
   function open() {
+    chooseSaved([]);
     W("");
     U([]);
     D(demo ? "" : jd);
@@ -458,7 +561,7 @@ export default function Workspace() {
         <div className="private">
           <ShieldCheck size={23} />
           <b>Private by design</b>
-          <p>Your documents stay in this browser tab.</p>
+          <p>Your saved resumes are encrypted in the database.</p>
         </div>
         <button className="account" onClick={() => (active ? T(3) : open())}>
           <UserRound size={19} />
@@ -639,6 +742,9 @@ export default function Workspace() {
                   {a.scope} · {ms(a.ms)} {a.failed ? "· Keyword fallback" : ""}
                 </small>
                 <h2>{a.q}</h2>
+                {a.trace && (
+                  <p className="fine">LangGraph · {a.trace.join(" → ")}</p>
+                )}
                 {!a.hits.length ? (
                   <p>I couldn’t verify that from these resumes.</p>
                 ) : (
@@ -841,10 +947,41 @@ export default function Workspace() {
               <p>
                 {active
                   ? "Signed in as " + auth.name + ". "
-                  : "Use a passkey to sign in. "}
-                Closing this tab clears your review. The server stores your
-                display name, passkey public information and session records.
+                  : "Sign in using your email. "}
+                Clear review removes the local copy. Open New review or Edit
+                review to delete saved files. Profile deletion also deletes all
+                saved resumes.
               </p>
+              {active && (
+                <>
+                  <h3>Account protection</h3>
+                  {auth.passkey ? (
+                    <p>Email code and passkey required at login.</p>
+                  ) : (
+                    <>
+                      <p>
+                        Add a passkey as a required second step. Keep a synced
+                        backup. Losing your only key will lock you out.
+                      </p>
+                      <div className="row">
+                        <button
+                          disabled={pending}
+                          className="soft"
+                          onClick={() => authenticate("enroll")}
+                        >
+                          Add passkey
+                        </button>
+                        <button
+                          disabled={pending}
+                          onClick={() => authenticate("link")}
+                        >
+                          Link previous passkey
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
               <div className="row">
                 <button className="soft" onClick={reset}>
                   <Trash2 size={16} />
@@ -865,7 +1002,7 @@ export default function Workspace() {
                       onClick={() => {
                         if (
                           confirm(
-                            "Delete this profile and revoke all sessions? Remove the saved passkey separately in your password manager.",
+                            "Delete this profile, ALL saved resumes and all sessions? Remove the saved passkey separately in your password manager.",
                           )
                         )
                           authenticate("delete");
@@ -942,60 +1079,80 @@ export default function Workspace() {
             ) : modal === "account" ? (
               <>
                 <small>Personal workspace</small>
-                <h2>Continue with a passkey</h2>
+                <h2>{sent ? "Check your email" : "Continue with email"}</h2>
                 <p>
-                  Use your device lock or password manager. Your resumes stay in
-                  this tab.
+                  {sent
+                    ? "If eligible, you’ll receive an eight-digit code. Use this browser within five minutes."
+                    : auth.signup === false
+                      ? "Existing accounts only."
+                      : "Sign up or log in with a one-time code. No password required."}
                 </p>
-                <button
-                  className="primary"
-                  disabled={pending}
-                  onClick={() => authenticate("login")}
+                <form
+                  className="signup"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    authenticate(sent ? "verify" : "send");
+                  }}
                 >
-                  <ShieldCheck size={18} />
-                  Log in with passkey
-                </button>
-                {auth.signup === false ? (
-                  <p>New registrations are closed.</p>
-                ) : (
-                  <form
-                    className="signup"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      authenticate("register");
-                    }}
-                  >
-                    <h3>First time here?</h3>
+                  {sent ? (
                     <label>
-                      Display name
+                      Verification code
                       <input
+                        autoFocus
                         required
-                        autoComplete="nickname"
-                        maxLength={48}
-                        placeholder="Name or alias"
+                        inputMode="numeric"
+                        pattern="[0-9]{8}"
+                        maxLength={8}
+                        autoComplete="one-time-code"
+                        value={code}
+                        onChange={(e) => setCode(e.target.value)}
+                      />
+                    </label>
+                  ) : (
+                    <label>
+                      Email address
+                      <input
+                        autoFocus
+                        type="email"
+                        required
+                        autoComplete="email"
+                        maxLength={254}
                         value={displayName}
+                        placeholder="you@example.com"
                         onChange={(e) => setName(e.target.value)}
                       />
                     </label>
+                  )}
+                  <button className="primary" disabled={pending}>
+                    {pending
+                      ? "Please wait…"
+                      : sent
+                        ? "Verify and continue"
+                        : "Send code"}
+                  </button>
+                  {sent && (
                     <button
-                      type="submit"
-                      className="soft"
-                      disabled={pending || !displayName.trim()}
+                      type="button"
+                      disabled={pending}
+                      onClick={() => {
+                        setSent(false);
+                        setCode("");
+                        W("");
+                      }}
                     >
-                      <Plus size={16} />
-                      Sign up with passkey
+                      Change email or request a new code
                     </button>
-                    <p className="fine">
-                      Save a synced passkey to use another device. This app has
-                      no email recovery.
-                    </p>
-                  </form>
-                )}
-                {pending && <p role="status">Waiting for your device…</p>}
+                  )}
+                  <p className="fine">
+                    Returning users with an enrolled passkey will also confirm
+                    on their device. To link an older account, sign in and open
+                    Settings.
+                  </p>
+                </form>
               </>
             ) : (
               <>
-                <small>Local processing</small>
+                <small>Encrypted storage</small>
                 <h2>{demo ? "Start a review" : "Edit review"}</h2>
                 <label className="soft">
                   Load job description
@@ -1035,6 +1192,14 @@ export default function Workspace() {
                     onChange={(e) => D(e.target.value)}
                   />
                 </label>
+                {auth.id && (
+                  <Saved
+                    owner={auth.id}
+                    change={chooseSaved}
+                    refresh={refresh}
+                    report={report}
+                  />
+                )}
                 <label className="drop">
                   <UploadCloud />
                   {files.length
@@ -1052,7 +1217,9 @@ export default function Workspace() {
                 </label>
                 <p className="fine">
                   PDF or TXT · 40 files, 8 MB each, 40 MB total. Text PDFs only.
-                  A new batch replaces the previous one.
+                  Ranking saves each new original and its text to your account.
+                  Job requirements and questions go to the server for analysis.
+                  Completed uploads remain saved even if another file fails.
                 </p>
                 <label>
                   <input
@@ -1064,7 +1231,7 @@ export default function Workspace() {
                 </label>
                 <p />
                 <button disabled={!!busy} className="primary" onClick={save}>
-                  {busy || "Rank resumes"}
+                  {busy || (files.length ? "Save and rank" : "Rank resumes")}
                 </button>
               </>
             )}

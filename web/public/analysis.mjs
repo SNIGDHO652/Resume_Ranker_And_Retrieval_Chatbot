@@ -115,6 +115,20 @@ self.onmessage = async ({ data: m }) => {
       postMessage({
         type: "answer",
         hits: answer(scoped, m.question, m.id, lookup),
+        semantic: lookup
+          ? Object.fromEntries(
+              scoped.map((doc) => [
+                doc.id,
+                doc.rows.map((row) => {
+                  const v = lookup.get(row.quote),
+                    q = lookup.get(m.question);
+                  let sum = 0;
+                  for (let i = 0; i < v.length; i++) sum += v[i] * q[i];
+                  return Number(sum.toFixed(6));
+                }),
+              ]),
+            )
+          : {},
         failed,
         ms: performance.now() - t,
       });

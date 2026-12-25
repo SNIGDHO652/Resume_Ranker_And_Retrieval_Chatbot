@@ -1,0 +1,4 @@
+web/public/runtime/** linguist-vendored
+web/public/models/** linguist-vendored
+*.onnx binary
+*.wasm binary

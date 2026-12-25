@@ -9,41 +9,51 @@ export type Profile = {
   id?: string;
   expires?: number;
   signup?: boolean;
+  passkey?: boolean;
 };
-async function api(path: string, body?: unknown) {
-  const res = await fetch("/api/" + path, {
+export async function api(path: string, body?: unknown, owner?: string) {
+  const headers: Record<string, string> = {};
+  if (body) {
+    headers["Content-Type"] = "application/json";
+    headers["X-Workspace-Action"] = "account";
+  }
+  if (owner) headers["X-Review-Owner"] = owner;
+  const response = await fetch("/api/" + path, {
     method: body ? "POST" : "GET",
     cache: "no-store",
     credentials: "same-origin",
-    headers: body
-      ? { "Content-Type": "application/json", "X-Workspace-Action": "account" }
-      : {},
+    headers,
     body: body ? JSON.stringify(body) : undefined,
   });
-  return readAccountResponse(res);
+  return readAccountResponse(response);
 }
 export const profile = (): Promise<Profile> => api("profile");
-export async function action(
-  flow: "login" | "register" | "logout" | "delete",
-  name: string,
-): Promise<Profile> {
-  if (flow === "logout" || flow === "delete") return api(flow, {});
-  if (!window.PublicKeyCredential || !window.isSecureContext)
-    throw Error("Use a passkey-enabled browser on HTTPS or localhost.");
-  const optionsJSON = await api(
-    flow + "/options",
-    flow === "register" ? { name } : {},
-  );
-  let proof;
-  try {
-    proof =
-      flow === "register"
+export type Flow = "send" | "verify" | "logout" | "delete" | "enroll" | "link";
+export async function action(flow: Flow, email: string, code: string) {
+  if (flow === "send") return api("otp/request", { email });
+  if (flow === "verify") {
+    const result = await api("otp/verify", { code });
+    if (!result.passkeyRequired) return result;
+    const credential = await startAuthentication({
+      optionsJSON: result.options,
+    });
+    return api("otp/passkey", { credential });
+  }
+  if (flow === "enroll" || flow === "link") {
+    const optionsJSON = await api("passkey/options?mode=" + flow, {});
+    const credential =
+      flow === "enroll"
         ? await startRegistration({ optionsJSON })
         : await startAuthentication({ optionsJSON });
-  } catch {
-    throw Error(
-      "Passkey request cancelled or unavailable. Check your device lock and try again.",
-    );
+    return api("passkey/" + flow, { credential });
   }
-  return api(flow + "/verify", proof);
+  return api(flow, {});
+}
+export function encodeFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(Error("Cannot read file."));
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+    reader.readAsDataURL(file);
+  });
 }

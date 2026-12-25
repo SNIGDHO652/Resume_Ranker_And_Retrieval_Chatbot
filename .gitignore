@@ -13,3 +13,9 @@ dist/
 test-results/
 weights.json
 web/wrangler.github.json
+*.sqlite*
+*.db
+.pytest_cache/
+.ruff_cache/
+*.pem
+*.key

@@ -1,5 +1,7 @@
 # Train the scoring model locally
 
+**Storage reminder** — In the signed-in web app, Save and rank stores originals and extracted text in your database. Use authorized documents, then delete them from Saved resumes when done. Clearing the tab alone leaves the saved copies in place.
+
 The web version has two models. A fixed quantized MiniLM encoder makes 384-dimensional vectors. A small nonnegative linear ranker combines three signals. The trainer changes the ranker, leaving MiniLM and Ollama unchanged. You need Python 3.12 and NumPy, not a GPU or an API key.
 
 ## Try the file format

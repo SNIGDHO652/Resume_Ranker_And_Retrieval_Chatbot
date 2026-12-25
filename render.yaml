@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: resume-ranker-python
+    runtime: python
+    region: singapore
+    plan: free
+    branch: main
+    autoDeployTrigger: "off"
+    buildCommand: python -m pip install --no-cache-dir -r server/requirements.txt
+    startCommand: python -m uvicorn server.main:app --host 0.0.0.0 --port $PORT --no-access-log --no-proxy-headers --limit-concurrency 10
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.12"
+      - key: APP_ORIGIN
+        value: https://resume-ranker-1106691942.snigdhobanerjee2001.workers.dev
+      - key: DATABASE_URL
+        sync: false
+      - key: EDGE_SECRET
+        sync: false
+      - key: AUTH_KEY
+        sync: false
+      - key: DATA_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: MAIL_FROM
+        sync: false
+      - key: RETENTION_DAYS
+        value: "30"
+      - key: ALLOW_SIGNUP
+        value: "true"

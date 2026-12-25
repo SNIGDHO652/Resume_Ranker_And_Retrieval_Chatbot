@@ -28,10 +28,23 @@ for (const [code, message] of [
       },
     };
     const res = await worker.fetch(
-      new Request("https://example.org/api/profile", {
-        headers: { Cookie: "__Host-rr-session=test" },
+      new Request("https://example.org/api/passkey/link", {
+        method: "POST",
+        body: "{}",
+        headers: {
+          Origin: "https://example.org",
+          "X-Workspace-Action": "account",
+          "Content-Type": "application/json",
+          "content-length": "2",
+        },
       }),
-      { DB },
+      {
+        DB,
+        APP_ORIGIN: "https://example.org",
+        PYTHON_ORIGIN: "https://api.example.org",
+        EDGE_SECRET: "mock",
+        AUTH_LIMIT: { limit: () => ({ success: true }) },
+      },
     );
     assert.equal(res.status, 503);
     assert.equal(res.headers.get("cache-control"), "no-store");
