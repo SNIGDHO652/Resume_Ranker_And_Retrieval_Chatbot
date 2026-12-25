@@ -111,7 +111,20 @@ export default function Workspace() {
       </div>
     );
   }
-  const [displayName, setName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [retryAt, setRetryAt] = useState(0);
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    if (!retryAt) return;
+    const update = () => {
+      const left = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
+      setSeconds(left);
+      if (!left) setRetryAt(0);
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [retryAt]);
   const [sent, setSent] = useState(false),
     [code, setCode] = useState("");
   const [savedIds, chooseSaved] = useState<string[]>([]);
@@ -178,8 +191,14 @@ export default function Workspace() {
     W("");
     generation.current++;
     try {
-      const result = await action(flow, displayName, code);
+      if (flow === "send" && !/^\+[1-9][0-9]{7,14}$/.test(phone.replace(/\s/g, ""))) {
+        W("Use +, your country code and your mobile number.");
+        return;
+      }
+      const result = await action(flow, phone, code);
       if (flow === "send") {
+        setRetryAt(Date.now() + 60000);
+        setSeconds(60);
         setSent(true);
         setCode("");
         return;
@@ -190,8 +209,8 @@ export default function Workspace() {
       setQuota(null);
       sync(result);
       channel.current?.postMessage("refresh");
-      setName("");
-      if (flow === "enroll" || flow === "link") {
+      setPhone("");
+      if (flow === "enroll" || flow === "link" || flow === "remove") {
         T(3);
         return;
       }
@@ -262,7 +281,7 @@ export default function Workspace() {
     setCode("");
     chooseSaved([]);
     stop();
-    setName("");
+    setPhone("");
     F(samples);
     J(sampleJD);
     D(sampleJD);
@@ -947,7 +966,7 @@ export default function Workspace() {
               <p>
                 {active
                   ? "Signed in as " + auth.name + ". "
-                  : "Sign in using your email. "}
+                  : "Sign in by SMS. "}
                 Clear review removes the local copy. Open New review or Edit
                 review to delete saved files. Profile deletion also deletes all
                 saved resumes.
@@ -956,12 +975,24 @@ export default function Workspace() {
                 <>
                   <h3>Account protection</h3>
                   {auth.passkey ? (
-                    <p>Email code and passkey required at login.</p>
+                    <>
+                      <p>SMS code and passkey required at login.</p>
+                      <button
+                        disabled={pending}
+                        className="soft"
+                        onClick={() => {
+                          if (confirm("Switch back to SMS alone? Confirm with your passkey. This also signs out your other sessions."))
+                            authenticate("remove");
+                        }}
+                      >
+                        Turn off passkey
+                      </button>
+                    </>
                   ) : (
                     <>
                       <p>
-                        Add a passkey as a required second step. Keep a synced
-                        backup. Losing your only key will lock you out.
+                        Passkeys are optional. If enabled, you’ll need your passkey after
+                        each SMS code, including to turn it off. Keep a synced backup.
                       </p>
                       <div className="row">
                         <button
@@ -1079,13 +1110,13 @@ export default function Workspace() {
             ) : modal === "account" ? (
               <>
                 <small>Personal workspace</small>
-                <h2>{sent ? "Check your email" : "Continue with email"}</h2>
+                <h2>{sent ? "Check your messages" : "Continue with SMS"}</h2>
                 <p>
                   {sent
-                    ? "If eligible, you’ll receive an eight-digit code. Use this browser within five minutes."
+                    ? "Enter the six-digit code sent to the number ending in " + phone.replace(/\D/g, "").slice(-4) + " within five minutes. Never share it."
                     : auth.signup === false
                       ? "Existing accounts only."
-                      : "Sign up or log in with a one-time code. No password required."}
+                      : "Sign up or log in with a one-time SMS code. Include your country code."}
                 </p>
                 <form
                   className="signup"
@@ -1101,8 +1132,8 @@ export default function Workspace() {
                         autoFocus
                         required
                         inputMode="numeric"
-                        pattern="[0-9]{8}"
-                        maxLength={8}
+                        pattern="[0-9]{6}"
+                        maxLength={6}
                         autoComplete="one-time-code"
                         value={code}
                         onChange={(e) => setCode(e.target.value)}
@@ -1110,16 +1141,19 @@ export default function Workspace() {
                     </label>
                   ) : (
                     <label>
-                      Email address
+                      Mobile number
                       <input
                         autoFocus
-                        type="email"
+                        type="tel"
+                        disabled={pending}
                         required
-                        autoComplete="email"
-                        maxLength={254}
-                        value={displayName}
-                        placeholder="you@example.com"
-                        onChange={(e) => setName(e.target.value)}
+                        autoComplete="tel"
+                        title="Start with + and your country code"
+                        pattern={'[+][1-9][0-9 ]{7,20}'}
+                        maxLength={22}
+                        value={phone}
+                        placeholder="+91 98765 43210"
+                        onChange={(e) => setPhone(e.target.value)}
                       />
                     </label>
                   )}
@@ -1131,22 +1165,25 @@ export default function Workspace() {
                         : "Send code"}
                   </button>
                   {sent && (
-                    <button
-                      type="button"
-                      disabled={pending}
-                      onClick={() => {
-                        setSent(false);
-                        setCode("");
-                        W("");
-                      }}
-                    >
-                      Change email or request a new code
-                    </button>
+                    <div className="row">
+                      <button type="button" disabled={pending || seconds > 0}
+                        onClick={() => authenticate("send")}>
+                        {seconds ? "Resend in " + seconds + "s" : "Resend SMS"}
+                      </button>
+                      <button type="button" disabled={pending}
+                        onClick={() => {
+                          setSent(false);
+                          setCode("");
+                          W("");
+                        }}>
+                        Change number
+                      </button>
+                    </div>
                   )}
                   <p className="fine">
-                    Returning users with an enrolled passkey will also confirm
-                    on their device. To link an older account, sign in and open
-                    Settings.
+                    {sent
+                      ? "If you enabled a passkey, you’ll confirm it after the SMS code."
+                      : "By selecting Send code, you agree to receive an SMS for this sign-in. Message and data rates may apply. Passkeys are optional in Settings."}
                   </p>
                 </form>
               </>

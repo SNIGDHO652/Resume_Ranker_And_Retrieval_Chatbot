@@ -48,28 +48,28 @@ try {
     403,
   );
   await btn("New review").click();
-  async function verifyEmail() {
-    await page.getByLabel("Email address").fill("reviewer@example.org");
+  async function verifySms() {
+    await page.getByLabel("Mobile number").fill("+1 202 555 0143");
     await btn("Send code").click();
     await expect(page.getByLabel("Verification code")).toBeVisible();
     await page
       .getByLabel("Verification code")
-      .fill(readFileSync(process.env.TEST_MAIL, "utf8"));
+      .fill(readFileSync(process.env.TEST_SMS, "utf8"));
     await btn("Verify and continue").click();
   }
-  await verifyEmail();
+  await verifySms();
   await expect(btn("Rank resumes")).toBeVisible({ timeout: 10000 });
   const user = await profile();
   const peer = await context.newPage();
   await peer.goto(origin);
-  await expect(peer.locator("button.account")).toContainText("reviewer");
-  assert.equal(user.name, "reviewer");
+  await expect(peer.locator("button.account")).toContainText("•••• 0143");
+  assert.equal(user.name, "•••• 0143");
   assert.ok(
     (await context.cookies()).some(
       (c) => c.name === "local-rr2" && c.httpOnly && c.sameSite === "Strict",
     ),
   );
-  console.log("Verified email OTP and checked the session.");
+  console.log("Verified SMS OTP and checked the session.");
   const pdfPage = await context.newPage();
   await pdfPage.setContent("<p>Python Docker</p>");
   const pdf = await pdfPage.pdf();
@@ -133,6 +133,7 @@ try {
     runtime,
   );
   await btn("Settings").click();
+  await expect(page.getByText(/Passkeys are optional/)).toBeVisible();
   await btn("Add passkey").click();
   await expect(page.getByText(/passkey required at login/i)).toBeVisible();
   await btn("Sign out").click();
@@ -142,7 +143,7 @@ try {
   await expect(peer.locator("button.account")).toContainText("Sign up");
   await peer.close();
   await btn("Sign up / Log in").click();
-  await verifyEmail();
+  await verifySms();
   await expect(btn("Rank resumes")).toBeVisible();
   assert.equal((await profile()).id, user.id);
   await expect(page.locator(".record")).toHaveCount(2);
@@ -162,6 +163,21 @@ try {
   await expect(
     page.getByText("TestCandidate · 1", { exact: true }).first(),
   ).toBeVisible({ timeout: 60000 });
+  await btn("Settings").click();
+  page.once("dialog", (d) => d.accept());
+  await btn("Turn off passkey").click();
+  await expect(btn("Add passkey")).toBeVisible();
+  assert.equal((await profile()).passkey, false);
+  await btn("Sign out").click();
+  await btn("Sign up / Log in").click();
+  const before = requests.filter(([url]) => url.endsWith("/api/otp/passkey")).length;
+  assert.equal(before, 1);
+  await verifySms();
+  await expect(btn("Rank resumes")).toBeVisible();
+  assert.equal((await profile()).id, user.id);
+  assert.equal(requests.filter(([url]) => url.endsWith("/api/otp/passkey")).length, before);
+  console.log("Verified SMS-only login after passkey removal.");
+  await page.keyboard.press("Escape");
   await btn("Settings").click();
   page.once("dialog", (d) => d.accept());
   await btn("Delete profile").click();

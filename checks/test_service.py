@@ -12,18 +12,37 @@ os.environ.update(
     DATABASE_URL=os.getenv("TEST_DATABASE_URL", "sqlite:///" + work.name + "/tests.db"),
     LOCAL_QWEN="0",
     ALLOW_SIGNUP="true",
+    SMS_ALLOWLIST="*",
+    DAILY_SMS_CAP="1000",
 )
 from server.main import app
 from server import auth, storage
 
-mail = {}
+from server import sms
+
+inbox = {}
+
+
+def number():
+    return "+91" + str(9000000000 + secrets.randbelow(1000000000))
 
 
 @pytest.fixture
 def client(monkeypatch):
-    monkeypatch.setattr(
-        auth, "email_code", lambda addr, code, key: mail.update({addr: code})
-    )
+    pending = {}
+
+    def send_sms(phone):
+        sid = "VE" + secrets.token_hex(16)
+        inbox[phone] = f"{secrets.randbelow(1000000):06d}"
+        pending[sid] = (phone, inbox[phone])
+        return sid
+
+    def check(sid, code):
+        phone, correct = pending[sid]
+        return phone if correct == code else None
+
+    monkeypatch.setattr(sms, "start", send_sms)
+    monkeypatch.setattr(sms, "check", check)
     with TestClient(
         app,
         headers={
@@ -37,10 +56,10 @@ def client(monkeypatch):
 
 
 def send(c):
-    addr = uuid.uuid4().hex + "@example.org"
-    r = c.post("/api/otp/request", json={"email": addr})
+    addr = number()
+    r = c.post("/api/otp/request", json={"phone": addr})
     assert r.status_code == 200, r.text
-    return addr, mail[addr]
+    return addr, inbox[addr]
 
 
 def signin(c):
@@ -48,7 +67,7 @@ def signin(c):
     r = c.post("/api/otp/verify", json={"code": code})
     assert r.status_code == 200, r.text
     user = r.json()
-    assert user["active"] and user["name"] == addr.split("@")[0]
+    assert user["active"] and user["name"] == "•••• " + addr[-4:]
     c.headers["X-Review-Owner"] = user["id"]
     return user
 
@@ -82,13 +101,13 @@ def test_origin_and_auth(client):
 
 def test_bruteforce_cooldown_and_browser(client):
     addr, code = send(client)
-    assert client.post("/api/otp/request", json={"email": addr}).status_code == 429
+    assert client.post("/api/otp/request", json={"phone": addr}).status_code == 429
     token = client.cookies.get(auth.FLOW)
     client.cookies.clear()
     assert client.post("/api/otp/verify", json={"code": code}).status_code == 401
     client.cookies.set(auth.FLOW, token)
     for i in range(5):
-        wrong = "00000000" if code != "00000000" else "12345678"
+        wrong = "000000" if code != "000000" else "123456"
         assert client.post("/api/otp/verify", json={"code": wrong}).status_code == 401
     assert client.post("/api/otp/verify", json={"code": code}).status_code == 401
 
@@ -234,26 +253,26 @@ def test_retention(client):
 
 
 def test_allowlist(client, monkeypatch):
-    monkeypatch.setenv("EMAIL_ALLOWLIST", "invited@example.org")
-    addr = "uninvited@example.org"
-    assert client.post("/api/otp/request", json={"email": addr}).status_code == 200
-    assert addr not in mail
+    monkeypatch.setenv("SMS_ALLOWLIST", "+12025550143")
+    addr = number()
+    assert client.post("/api/otp/request", json={"phone": addr}).status_code == 200
+    assert addr not in inbox
 
 
-def test_email_delivery_failure_rolls_back(client, monkeypatch):
+def test_sms_delivery_failure_rolls_back(client, monkeypatch):
     from fastapi import HTTPException
 
     def unavailable(*args):
-        raise HTTPException(503, "Mail unavailable.")
+        raise HTTPException(503, "SMS unavailable.")
 
-    monkeypatch.setattr(auth, "email_code", unavailable)
-    addr = uuid.uuid4().hex + "@example.org"
-    r = client.post("/api/otp/request", json={"email": addr})
+    monkeypatch.setattr(sms, "start", unavailable)
+    addr = number()
+    r = client.post("/api/otp/request", json={"phone": addr})
     assert r.status_code == 503
     with storage.Session.begin() as db:
         assert (
             db.query(storage.Flow)
-            .filter_by(email_id=storage.mac("email", addr))
+            .filter_by(identity_id=storage.mac("phone", addr))
             .first()
             is None
         )
@@ -293,18 +312,199 @@ def test_account_changed_between_selection_and_upload(client):
     assert client.post("/api/resumes", json=payload).status_code == 409
 
 
-def test_provider_request_redaction(monkeypatch):
+@pytest.mark.parametrize(
+    "phone",
+    [
+        "9999999999",
+        "+999",
+        "+0012025550143",
+        "+912345abcde",
+        "+1234567890123456",
+        "user@example.com",
+    ],
+)
+def test_requires_international_number(client, phone):
+    assert client.post("/api/otp/request", json={"phone": phone}).status_code == 422
+
+
+def test_sms_only_returning_user(client, monkeypatch):
+    addr, code = send(client)
+    original = client.post("/api/otp/verify", json={"code": code}).json()
+    assert original["passkey"] is False
+    client.post("/api/logout", json={})
+    now = storage.now() + 3601
+    monkeypatch.setattr(storage, "now", lambda: now)
+    monkeypatch.setattr(auth, "now", lambda: now)
+    monkeypatch.setenv("ALLOW_SIGNUP", "false")
+    assert client.post("/api/otp/request", json={"phone": addr}).status_code == 200
+    assert (
+        client.post("/api/otp/verify", json={"code": inbox[addr]}).json()["id"]
+        == original["id"]
+    )
+
+
+def test_sms_alone_cannot_bypass_enrolled_key(client, monkeypatch):
+    phone, code = send(client)
+    with storage.Session.begin() as db:
+        eid = storage.mac("phone", phone)
+        db.add(
+            storage.Account(
+                identity_id=eid,
+                alias=storage.encrypt(b"masked", eid),
+                credential="enrolled",
+            )
+        )
+    res = client.post("/api/otp/verify", json={"code": code})
+    assert res.json()["passkeyRequired"]
+    assert client.get("/api/profile").json()["active"] is False
+    assert (
+        client.post("/api/passkey/remove", json={"credential": {}}).status_code == 401
+    )
+    assert (
+        client.post(
+            "/api/otp/passkey", json={"credential": {"id": "wrong"}}
+        ).status_code
+        == 401
+    )
+    assert not client.get("/api/profile").json()["active"]
+
+
+def test_delivery_binding(client, monkeypatch):
+    addr, code = send(client)
+    with storage.Session.begin() as db:
+        flow = db.get(storage.Flow, storage.mac("flow", client.cookies.get(auth.FLOW)))
+        assert flow.proof.startswith("VE") and flow.identity_id == storage.mac(
+            "phone", addr
+        )
+        assert (
+            addr.encode() not in flow.alias
+            and storage.decrypt(flow.alias, flow.identity_id).decode()
+            == "•••• " + addr[-4:]
+        )
+    monkeypatch.setattr(sms, "check", lambda *_: "+12025550143")
+    assert client.post("/api/otp/verify", json={"code": code}).status_code == 401
+
+
+def test_daily_limit_before_provider(client, monkeypatch):
+    # Keep this budget separate from the other test users.
+    throttle = storage.throttle
+    key = str(uuid.uuid4())
+
+    def limited(k, n, w):
+        throttle(key if k == "sms-budget" else k, n, w)
+
+    monkeypatch.setattr(auth, "throttle", limited)
+    monkeypatch.setenv("DAILY_SMS_CAP", "1")
+    send(client)
+    phone = number()
+    assert client.post("/api/otp/request", json={"phone": phone}).status_code == 429
+    assert phone not in inbox
+
+
+@pytest.fixture
+def twilio(monkeypatch):
+    monkeypatch.setenv("TWILIO_API_KEY_SID", "SK" + "b" * 32)
+    monkeypatch.setenv("TWILIO_API_KEY_SECRET", "fake")
+    monkeypatch.setenv("TWILIO_VERIFY_SERVICE_SID", "VA" + "a" * 32)
+    sms.validate_config()
+    return dict(
+        sid="VE" + "c" * 32,
+        service_sid="VA" + "a" * 32,
+        to="+12025550143",
+        channel="sms",
+    )
+
+
+def test_provider_contract(monkeypatch, twilio):
     seen = []
-    monkeypatch.setenv("RESEND_API_KEY", "mail-test")
-    monkeypatch.setenv("MAIL_FROM", "test@example.org")
 
-    def stub(url, **opts):
-        seen.append((url, opts))
-        return auth.httpx.Response(200, request=auth.httpx.Request("POST", url))
+    def post(url, **kw):
+        seen.append((url, kw))
+        status = "pending" if url.endswith("/Verifications") else "approved"
+        return sms.httpx.Response(
+            201 if status == "pending" else 200,
+            json=dict(twilio, status=status),
+            request=sms.httpx.Request("POST", url),
+        )
 
-    monkeypatch.setattr(auth.httpx, "post", stub)
-    auth.email_code("reviewer@example.org", "00009922", "unique")
-    url, opts = seen[0]
-    assert url == "https://api.resend.com/emails"
-    assert "00009922" in opts["json"]["text"]
-    assert "00009922" not in opts["json"]["subject"]
+    monkeypatch.setattr(sms.httpx, "post", post)
+    sid = sms.start(twilio["to"])
+    assert sms.check(sid, "012345") == twilio["to"]
+    base = "https://verify.twilio.com/v2/Services/" + twilio["service_sid"]
+    assert seen[0][0] == base + "/Verifications" and seen[0][1]["data"] == {
+        "Channel": "sms",
+        "To": twilio["to"],
+    }
+    assert seen[1][0] == base + "/VerificationCheck" and seen[1][1]["data"] == {
+        "VerificationSid": sid,
+        "Code": "012345",
+    }
+    assert all(
+        x["auth"] == ("SK" + "b" * 32, "fake") and not x["follow_redirects"]
+        for _, x in seen
+    )
+
+
+@pytest.mark.parametrize(
+    "status,expected", [(404, None), (429, 429), (401, 503), (500, 503)]
+)
+def test_provider_errors(monkeypatch, twilio, status, expected):
+    def post(url, **kw):
+        return sms.httpx.Response(
+            status, text="private content", request=sms.httpx.Request("POST", url)
+        )
+
+    monkeypatch.setattr(sms.httpx, "post", post)
+    if expected:
+        with pytest.raises(sms.HTTPException) as exc:
+            sms.check(twilio["sid"], "012345")
+        assert (
+            exc.value.status_code == expected
+            and "private content" not in exc.value.detail
+        )
+    else:
+        assert sms.check(twilio["sid"], "012345") is None
+
+
+def test_pending_or_wrong_sid(monkeypatch, twilio):
+    simulated = dict(twilio, status="pending")
+    monkeypatch.setattr(sms, "_post", lambda *args: simulated)
+    assert sms.check(twilio["sid"], "123456") is None
+    simulated.update(status="approved", sid="VE" + "d" * 32)
+    assert sms.check(twilio["sid"], "123456") is None
+
+
+def test_configuration_fail_closed(monkeypatch, twilio):
+    for bad in ["", "*,+12025550143", "incorrect"]:
+        monkeypatch.setenv("SMS_ALLOWLIST", bad)
+        with pytest.raises(RuntimeError):
+            sms.validate_config()
+
+
+def test_wrong_key_cannot_remove_passkey(client):
+    user = signin(client)
+    with storage.Session.begin() as db:
+        db.get(storage.Account, user["id"]).credential = "original"
+    assert client.post("/api/passkey/options?mode=remove", json={}).status_code == 200
+    assert (
+        client.post(
+            "/api/passkey/remove", json={"credential": {"id": "other"}}
+        ).status_code
+        == 401
+    )
+    assert client.get("/api/profile").json()["passkey"] is True
+
+
+def test_sms_does_not_claim_other_identity(client):
+    phone = number()
+    eid = storage.mac("email", phone)
+    with storage.Session.begin() as db:
+        prior = storage.Account(
+            identity_id=eid, alias=storage.encrypt(b"existing", eid)
+        )
+        db.add(prior)
+        db.flush()
+        legacy_id = prior.id
+    assert client.post("/api/otp/request", json={"phone": phone}).status_code == 200
+    signed = client.post("/api/otp/verify", json={"code": inbox[phone]})
+    assert signed.status_code == 200 and signed.json()["id"] != legacy_id

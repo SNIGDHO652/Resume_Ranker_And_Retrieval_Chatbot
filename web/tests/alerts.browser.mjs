@@ -24,7 +24,7 @@ try {
   await click("Dismiss limit notification");
   await expect(alert).toHaveCount(0);
   await click("New review");
-  await page.getByLabel("Email address").fill("reviewer@example.org");
+  await page.getByLabel("Mobile number").fill("+1 202 555 0143");
   for (const [quota, phrase] of [
     ["D1_READ", "daily read"],
     ["D1_WRITE", "daily write"],

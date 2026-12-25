@@ -92,7 +92,8 @@ class Base(DeclarativeBase):
 class Account(Base):
     __tablename__ = "rr_accounts"
     id = Column(String, primary_key=True, default=uid)
-    email_id = Column(String, unique=True, nullable=False)
+    # Keep the original SQL column for upgrades. HMAC namespaces separate identities.
+    identity_id = Column("email_id", String, unique=True, nullable=False)
     alias = Column(LargeBinary, nullable=False)
     credential = Column(String, unique=True)
     public_key = Column(LargeBinary)
@@ -103,7 +104,8 @@ class Account(Base):
 class Flow(Base):
     __tablename__ = "rr_auth_flows"
     id = Column(String, primary_key=True)
-    email_id = Column(String, unique=True, nullable=False)
+    # Keep the original SQL column for upgrades. HMAC namespaces separate identities.
+    identity_id = Column("email_id", String, unique=True, nullable=False)
     alias = Column(LargeBinary, nullable=False)
     proof = Column(String)
     challenge = Column(LargeBinary)

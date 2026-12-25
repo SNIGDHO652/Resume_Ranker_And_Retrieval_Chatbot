@@ -1,8 +1,9 @@
-"""Email verification, server-side sessions and WebAuthn step-up."""
+"""SMS verification, server-side sessions and WebAuthn step-up."""
 
 import base64, hmac, json, os, secrets
 from urllib.parse import urlsplit
-import httpx, webauthn
+import webauthn
+from . import sms
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
     ResidentKeyRequirement,
@@ -10,7 +11,7 @@ from webauthn.helpers.structs import (
 )
 from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy import select, delete
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, Field
 from .storage import (
     Account,
     Login,
@@ -74,7 +75,7 @@ def details(user, login):
     return dict(
         active=True,
         id=user.id,
-        name=decrypt(user.alias, user.email_id).decode(),
+        name=decrypt(user.alias, user.identity_id).decode(),
         expires=login.expires,
         passkey=bool(user.credential),
         signup=signups(),
@@ -91,38 +92,12 @@ def issue(req, res, db, user):
     return details(user, login)
 
 
-def email_code(email, code, nonce):
-    # The local test suite injects a memory-only mail sink.
-    try:
-        r = httpx.post(
-            "https://api.resend.com/emails",
-            headers={
-                "Authorization": "Bearer " + os.environ["RESEND_API_KEY"],
-                "Idempotency-Key": nonce,
-            },
-            json={
-                "from": os.environ["MAIL_FROM"],
-                "to": [email],
-                "subject": "Resume Ranker sign-in",
-                "text": f"Your sign-in code is {code}. It expires in five minutes. Never share it. If you did not request it, ignore this email.",
-            },
-            timeout=10,
-        )
-        if r.status_code == 429:
-            raise HTTPException(
-                429, "Email delivery is temporarily limited. Try later."
-            )
-        r.raise_for_status()
-    except (httpx.HTTPError, KeyError):
-        raise HTTPException(503, "Unable to send a code. Please try later.") from None
-
-
-class Address(BaseModel):
-    email: EmailStr
+class Destination(BaseModel):
+    phone: str = Field(pattern=sms.PHONE, max_length=16)
 
 
 class Code(BaseModel):
-    code: str = Field(pattern=r"^[0-9]{8}$")
+    code: str = Field(pattern=r"^[0-9]{6}$")
 
 
 class Proof(BaseModel):
@@ -140,29 +115,25 @@ def profile(request: Request):
 
 
 @router.post("/otp/request")
-def send(data: Address, request: Request, response: Response):
-    email = str(data.email).lower()
-    if any(ch in email for ch in ("\r", "\n")):
-        raise HTTPException(400, "Invalid email.")
-    eid = mac("email", email)
+def send(data: Destination, request: Request, response: Response):
+    phone = data.phone
+    eid = mac("phone", phone)
     ip = request.headers.get("x-rr-ip", "local")
     throttle("ip:" + ip, 10, 600)
     throttle("minute:" + eid, 1, 60)
-    throttle("mail:" + eid, 5, 3600)
+    throttle("sms:" + eid, 5, 3600)
     raw = secrets.token_urlsafe(32)
-    code = f"{secrets.randbelow(100000000):08d}"
     flow_id = mac("flow", raw)
+    permitted = sms.recipients()
     with Session.begin() as db:
         clean(db)
-        permitted = {
-            x.strip().lower()
-            for x in os.getenv("EMAIL_ALLOWLIST", "").split(",")
-            if x.strip()
-        }
-        allowed = (signups() and (not permitted or email in permitted)) or bool(
-            db.scalar(select(Account.id).where(Account.email_id == eid))
+        allowed = ("*" in permitted or phone in permitted) and (
+            signups()
+            or bool(db.scalar(select(Account.id).where(Account.identity_id == eid)))
         )
-        previous = db.scalar(select(Flow).where(Flow.email_id == eid).with_for_update())
+        previous = db.scalar(
+            select(Flow).where(Flow.identity_id == eid).with_for_update()
+        )
         if previous:
             if previous.expires > now() + 240:
                 raise HTTPException(
@@ -173,21 +144,34 @@ def send(data: Address, request: Request, response: Response):
         db.add(
             Flow(
                 id=flow_id,
-                email_id=eid,
-                alias=encrypt(email.split("@")[0].encode(), eid),
-                proof=mac("otp", raw + ":" + code) if allowed else None,
+                identity_id=eid,
+                alias=encrypt(("•••• " + phone[-4:]).encode(), eid),
+                proof=None,
                 expires=now() + 300,
             )
         )
-    cookie(response, FLOW, raw, 300)
     if allowed:
         try:
-            throttle("provider-budget", int(os.getenv("DAILY_EMAIL_CAP", "90")), 86400)
-            email_code(email, code, flow_id)
+            # Reserve before contacting the provider. No automatic retries on timeout.
+            try:
+                throttle("sms-budget", int(os.getenv("DAILY_SMS_CAP", "10")), 86400)
+            except HTTPException as exc:
+                if exc.status_code != 429:
+                    raise
+                raise HTTPException(
+                    429, "Daily SMS limit reached. Try again after midnight UTC."
+                ) from None
+            sid = sms.start(phone)
+            with Session.begin() as db:
+                record = db.get(Flow, flow_id, with_for_update=True)
+                if not record or record.expires <= now():
+                    raise invalid()
+                record.proof = sid
         except HTTPException:
             with Session.begin() as db:
                 db.execute(delete(Flow).where(Flow.id == flow_id))
             raise
+    cookie(response, FLOW, raw, 300)
     return {"sent": True}
 
 
@@ -219,8 +203,11 @@ def verify(data: Code, request: Request, response: Response):
         f = flow(request, db)
         if not f or not f.proof:
             raise invalid()
-        if not hmac.compare_digest(
-            f.proof, mac("otp", request.cookies[FLOW] + ":" + data.code)
+        verified = sms.check(f.proof, data.code)
+        if (
+            not verified
+            or not hmac.compare_digest(f.identity_id, mac("phone", verified))
+            or f.expires <= now()
         ):
             f.attempts += 1
             if f.attempts >= 5:
@@ -228,17 +215,19 @@ def verify(data: Code, request: Request, response: Response):
         else:
             f.proof = None
             user = db.scalar(
-                select(Account).where(Account.email_id == f.email_id).with_for_update()
+                select(Account)
+                .where(Account.identity_id == f.identity_id)
+                .with_for_update()
             )
             if not user:
                 if not signups():
                     raise invalid()
-                user = Account(email_id=f.email_id, alias=f.alias)
+                user = Account(identity_id=f.identity_id, alias=f.alias)
                 db.add(user)
                 db.flush()
             if user.credential:
                 f.challenge, options = auth_options()
-                f.expires = now() + 180
+                f.expires = min(f.expires, now() + 180)
                 return {"passkeyRequired": True, "options": options}
             db.delete(f)
             return issue(request, response, db, user)
@@ -264,7 +253,9 @@ def second_factor(data: Proof, request: Request, response: Response):
         if not f or f.proof or not f.challenge:
             raise invalid()
         user = db.scalar(
-            select(Account).where(Account.email_id == f.email_id).with_for_update()
+            select(Account)
+            .where(Account.identity_id == f.identity_id)
+            .with_for_update()
         )
         db.delete(f)
         try:
@@ -290,11 +281,13 @@ def second_factor(data: Proof, request: Request, response: Response):
 def begin(request: Request, mode: str = "enroll"):
     with Session.begin() as db:
         login, user = authenticated(request, db, True)
-        if user.credential or mode not in ("enroll", "link"):
+        if mode not in ("enroll", "link", "remove") or bool(user.credential) != (
+            mode == "remove"
+        ):
             raise HTTPException(409, "Passkey already enabled or invalid operation.")
         login.operation = mode
         login.until = now() + 180
-        if mode == "link":
+        if mode in ("link", "remove"):
             login.challenge, options = auth_options()
             return options
         opts = webauthn.generate_registration_options(
@@ -317,7 +310,7 @@ def enroll(mode: str, data: Proof, request: Request, response: Response):
     with Session.begin() as db:
         login, user = authenticated(request, db, True)
         if (
-            user.credential
+            bool(user.credential) != (mode == "remove")
             or not login.challenge
             or login.until < now()
             or login.operation != mode
@@ -326,7 +319,12 @@ def enroll(mode: str, data: Proof, request: Request, response: Response):
         challenge = login.challenge
         login.challenge = None
         try:
-            if mode == "link":
+            if mode == "remove":
+                if data.credential.get("id") != user.credential:
+                    raise invalid()
+                assertion(data.credential, challenge, user.public_key, user.counter)
+                key, counter = None, 0
+            elif mode == "link":
                 # Only the trusted gateway can supply a legacy credential record.
                 prior = json.loads(request.headers["x-rr-legacy"])
                 if prior["id"] != data.credential["id"]:
@@ -346,7 +344,7 @@ def enroll(mode: str, data: Proof, request: Request, response: Response):
         except Exception:
             db.flush()
         else:
-            user.credential = data.credential["id"]
+            user.credential = None if mode == "remove" else data.credential["id"]
             user.public_key = key
             user.counter = counter
             db.execute(delete(Login).where(Login.owner == user.id))
@@ -370,7 +368,7 @@ def logout(request: Request, response: Response):
 def remove(request: Request, response: Response):
     with Session.begin() as db:
         _, user = authenticated(request, db, True)
-        db.execute(delete(Flow).where(Flow.email_id == user.email_id))
+        db.execute(delete(Flow).where(Flow.identity_id == user.identity_id))
         db.delete(user)
     cookie(response, SID, "", 0)
     return {"active": False, "signup": signups()}

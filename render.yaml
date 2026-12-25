@@ -22,10 +22,22 @@ services:
         sync: false
       - key: DATA_KEY
         sync: false
-      - key: RESEND_API_KEY
+      # Create a dedicated Twilio Verify service (SMS, 6 digits). Keep Fraud Guard on.
+      # Use a server-side API key (SK...) and secret for the same account.
+      - key: TWILIO_API_KEY_SID
         sync: false
-      - key: MAIL_FROM
+      - key: TWILIO_API_KEY_SECRET
         sync: false
+      # Verify Service SID starts with VA.
+      - key: TWILIO_VERIFY_SERVICE_SID
+        sync: false
+      # Pilot with comma-separated international numbers, e.g. +12025550143.
+      # * permits public delivery. First restrict countries in Twilio, then review costs.
+      - key: SMS_ALLOWLIST
+        sync: false
+      # Shared send attempts per UTC day, including failed requests. Not a billing cap.
+      - key: DAILY_SMS_CAP
+        value: "10"
       - key: RETENTION_DAYS
         value: "30"
       - key: ALLOW_SIGNUP

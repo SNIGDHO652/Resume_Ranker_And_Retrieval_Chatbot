@@ -21,7 +21,7 @@ env:
 jobs:
   check:
     name: Test and package
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -42,12 +42,12 @@ jobs:
       - run: python -m pip install -r server/requirements.txt
         working-directory: .
       - run: ./node_modules/.bin/playwright install --with-deps chromium
-      - name: Check email codes, passkeys, saved files and retrieval in Chromium
+      - name: Check SMS codes, passkeys, saved files and retrieval in Chromium
         working-directory: .
         run: bash checks/browser.sh
 
   python-checks:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     services:
       postgres:
@@ -79,7 +79,7 @@ jobs:
     name: Publish to Cloudflare
     needs: [check, python-checks]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: production
     concurrency:

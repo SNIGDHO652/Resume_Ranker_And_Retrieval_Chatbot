@@ -98,9 +98,9 @@ export default {
       dest.pathname = u.pathname;
       if (
         u.pathname === "/api/passkey/options" &&
-        u.searchParams.get("mode") === "link"
+        ["link", "remove"].includes(u.searchParams.get("mode"))
       )
-        dest.search = "?mode=link";
+        dest.search = "?mode=" + u.searchParams.get("mode");
       const upstream = await fetch(dest, {
         method: req.method,
         headers: h,

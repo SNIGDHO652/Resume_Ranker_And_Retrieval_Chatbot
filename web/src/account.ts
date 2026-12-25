@@ -28,9 +28,9 @@ export async function api(path: string, body?: unknown, owner?: string) {
   return readAccountResponse(response);
 }
 export const profile = (): Promise<Profile> => api("profile");
-export type Flow = "send" | "verify" | "logout" | "delete" | "enroll" | "link";
-export async function action(flow: Flow, email: string, code: string) {
-  if (flow === "send") return api("otp/request", { email });
+export type Flow = "send" | "verify" | "logout" | "delete" | "enroll" | "link" | "remove";
+export async function action(flow: Flow, phone: string, code: string) {
+  if (flow === "send") return api("otp/request", { phone: phone.replace(/[\s()\-]/g, "") });
   if (flow === "verify") {
     const result = await api("otp/verify", { code });
     if (!result.passkeyRequired) return result;
@@ -39,7 +39,7 @@ export async function action(flow: Flow, email: string, code: string) {
     });
     return api("otp/passkey", { credential });
   }
-  if (flow === "enroll" || flow === "link") {
+  if (flow === "enroll" || flow === "link" || flow === "remove") {
     const optionsJSON = await api("passkey/options?mode=" + flow, {});
     const credential =
       flow === "enroll"
