@@ -15,15 +15,16 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def call(url, method="GET", headers=None, payload=None):
+def call(url, method="GET", headers=None, payload=None, *, html=False):
     data = json.dumps(payload).encode() if payload is not None else None
     req = Request(
         url,
         method=method,
         data=data,
         headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
+            "User-Agent": "ResumeRanker-Deploy/1.0",
+            "Accept": "text/html" if html else "application/json",
+            **({"Content-Type": "application/json"} if data is not None else {}),
             **(headers or {}),
         },
     )
@@ -32,18 +33,26 @@ def call(url, method="GET", headers=None, payload=None):
             NoRedirect, HTTPSHandler(context=ssl.create_default_context())
         )
         with opener.open(req, timeout=20) as res:
-            if res.status == 204 or urlsplit(url).hostname == "api.render.com":
+            if urlsplit(url).hostname == "api.render.com":
                 return {}
             raw = res.read(1024 * 1024)
-            if res.headers.get_content_type() == "text/html" and url.endswith("/"):
+            if html:
+                if res.headers.get_content_type() != "text/html":
+                    raise RuntimeError("Expected an HTML page.")
                 return {"homepage": b"Resume Ranker" in raw}
-            return json.loads(raw) if raw else {}
+            if not raw:
+                return {}
+            result = json.loads(raw)
+            if not isinstance(result, dict):
+                raise RuntimeError("Expected a JSON object.")
+            return result
     except HTTPError as exc:
-        raise RuntimeError(
-            f"{urlsplit(url).hostname} responded HTTP {exc.code}. Verify credentials and permissions."
-        ) from None
-    except (ValueError, TimeoutError, URLError, OSError):
-        raise RuntimeError(f"Could not verify {urlsplit(url).hostname}.") from None
+        raise RuntimeError(f"{urlsplit(url).hostname} returned HTTP {exc.code}.") from None
+    except ValueError:
+        raise RuntimeError("Invalid JSON response.") from None
+    except (URLError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RuntimeError(f"Connection failed ({type(reason).__name__}).") from None
 
 
 def check(env):
@@ -116,18 +125,36 @@ def configure(env, api):
     return config
 
 
-def wait_ready(fn, tries, seconds):
-    for i in range(tries):
+def wait_ready(label, fn, tries, seconds):
+    # Only print controlled messages. Never expose headers, bodies or hook URLs.
+    for attempt in range(1, tries + 1):
         try:
-            if fn():
-                return
-        except RuntimeError:
-            pass
-        if i + 1 < tries:
+            fn()
+        except RuntimeError as exc:
+            message = f"{label} [{attempt}/{tries}]: {exc}"
+            if attempt == tries:
+                raise RuntimeError(message) from None
+            print(message, flush=True)
             time.sleep(seconds)
-    raise RuntimeError(
-        "Readiness check failed. Check the service release, origin and shared secret."
-    )
+        else:
+            print(f"{label} passed.", flush=True)
+            return
+
+
+def verify_public(origin):
+    def profile():
+        result = call(origin + "/api/profile")
+        if result.get("origin") != origin:
+            raise RuntimeError("Missing or incorrect profile origin.")
+        if result.get("active") is not False:
+            raise RuntimeError("Expected an anonymous profile.")
+
+    def homepage():
+        if not call(origin + "/", html=True).get("homepage"):
+            raise RuntimeError("Missing Resume Ranker in HTML.")
+
+    wait_ready("Cloudflare GET /api/profile", profile, 20, 6)
+    wait_ready("Cloudflare GET /", homepage, 20, 6)
 
 
 def publish():
@@ -154,15 +181,19 @@ def publish():
     def ready():
         health = call(host + "/health")
         if health.get("commit") != env["GITHUB_SHA"] or health.get("version") != 2:
-            return False
+            raise RuntimeError("Waiting for the expected commit and API version.")
+
+    def api_profile():
         result = call(host + "/api/profile", headers={"X-RR-Edge": env["EDGE_SECRET"]})
-        return result.get("active") is False and result.get("origin") == origin
+        if result.get("active") is not False or result.get("origin") != origin:
+            raise RuntimeError("Expected anonymous profile with the Worker origin.")
 
     params = dict(parse_qsl(hook.query))
     params["ref"] = env["GITHUB_SHA"]
     print("Publishing the matching API commit to Render.", flush=True)
     call(hook._replace(query=urlencode(params)).geturl(), "POST")
-    wait_ready(ready, 80, 8)
+    wait_ready("Render GET /health", ready, 80, 8)
+    wait_ready("Render GET /api/profile", api_profile, 10, 6)
     file = WEB / "wrangler.github.json"
     with tempfile.TemporaryDirectory() as tmp:
         secret_path = Path(tmp) / "secret.json"
@@ -201,16 +232,9 @@ def publish():
             wrangler("deploy", "--secrets-file", str(secret_path))
         finally:
             file.unlink(missing_ok=True)
+    verify_public(origin)
     with open(env["GITHUB_STEP_SUMMARY"], "a") as fp:
         fp.write(f"## Resume Ranker\n\n[Open the app]({origin})\n")
-    wait_ready(
-        lambda: (
-            call(origin + "/api/profile").get("origin") == origin
-            and call(origin + "/").get("homepage")
-        ),
-        10,
-        6,
-    )
     print("Verified the public gateway at", origin)
 
 
@@ -219,3 +243,4 @@ if __name__ == "__main__":
         publish()
     except RuntimeError as error:
         sys.exit(str(error))
+
