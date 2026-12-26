@@ -1,4 +1,14 @@
-import { index, rank, answer, chunks, defaults, weights } from "./engine.mjs";
+import {
+  contextText,
+  passageSimilarity,
+  vectorText,
+  index,
+  rank,
+  answer,
+  chunks,
+  defaults,
+  weights,
+} from "./engine.mjs";
 let extractor,
   device = "Keywords",
   docs = [],
@@ -56,7 +66,8 @@ self.onmessage = async ({ data: m }) => {
         fallback = false;
       if (m.semantic) {
         const texts = [
-          ...next.flatMap((d) => d.rows.map((r) => r.quote)),
+          ...next.flatMap((d) => d.rows.map(vectorText)),
+          ...next.flatMap((d) => d.rows.map(contextText)),
           ...chunks(m.jd).map((r) => r.quote),
         ];
         const gpu = await self.navigator.gpu
@@ -120,11 +131,9 @@ self.onmessage = async ({ data: m }) => {
               scoped.map((doc) => [
                 doc.id,
                 doc.rows.map((row) => {
-                  const v = lookup.get(row.quote),
-                    q = lookup.get(m.question);
-                  let sum = 0;
-                  for (let i = 0; i < v.length; i++) sum += v[i] * q[i];
-                  return Number(sum.toFixed(6));
+                  return Number(
+                    passageSimilarity(row, m.question, lookup).toFixed(6),
+                  );
                 }),
               ]),
             )

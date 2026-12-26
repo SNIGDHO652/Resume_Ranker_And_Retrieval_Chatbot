@@ -5,42 +5,20 @@ from typing import TypedDict
 import httpx
 from langgraph.graph import StateGraph, START, END
 
-STOP = set(
-    "the of or a it in an to at from as on and is for by who has have with what which where did worked using do about candidate candidates experience years year built build implemented developed used had does can job their there they was he she used use skills required that needs needed me tell many how all".split()
+from .resume import (
+    passages as passages,
+    terms,
+    SPEC,
+    TECH,
+    ALIASES,
+    usable,
+    scope,
+    identity,
+    topics,
+    facets,
+    UNSAFE,
+    DURATION,
 )
-
-
-def terms(text):
-    text = re.sub(r"\bk8s\b", "kubernetes", text.lower())
-    text = re.sub(r"\bjs\b", "javascript", text)
-    return list(
-        dict.fromkeys(
-            t
-            for t in re.findall(r"\.net|[^\W_]+(?:[.\-][^\W_]+)*(?:\+\+|#)?", text)
-            if t not in STOP
-        )
-    )
-
-
-def passages(text):
-    for page, body in enumerate(text.split("\f"), 1):
-        section = "Profile"
-        for line in re.split(r"\n+|(?<=[.!?])\s+(?=[A-Z])", body):
-            line = line.strip()
-            match = re.fullmatch(
-                r"(?:technical )?(skills|projects|work experience|experience|education|certifications|summary)\s*:?\s*",
-                line,
-                re.I,
-            )
-            if match:
-                section = match.group(1)
-                continue
-            words = line.split()
-            for i in range(0, len(words), 65):
-                quote = " ".join(words[i : i + 75])
-                yield dict(quote=quote, section=section, page=page, keys=terms(quote))
-                if i + 75 >= len(words):
-                    break
 
 
 def score(docs, jd, semantic, weights):
@@ -52,11 +30,11 @@ def score(docs, jd, semantic, weights):
         raise ValueError("Invalid weights.")
     out = []
     for doc in docs:
-        keys = {k for row in doc["rows"] for k in row["keys"]}
+        keys = {k for row in doc["rows"] if usable(row) for k in row["keys"]}
         experience = {
             k
             for row in doc["rows"]
-            if re.search("experience|project", row["section"], re.I)
+            if usable(row) and row["section"] in SPEC["professional"]
             for k in row["keys"]
         }
         matched = [k for k in req if k in keys]
@@ -85,6 +63,8 @@ class State(TypedDict, total=False):
     docs: list
     question: str
     semantic: dict
+    fields: list
+    duration: bool
     route: str
     query: list
     retry: bool
@@ -148,27 +128,29 @@ def plan(s):
                 trace.append("Qwen3")
         except (KeyError, TypeError, ValueError, httpx.HTTPError):
             trace.append("Local planner unavailable")
+    docs, cleaned = scope(s["docs"], question)
+    fields = topics(cleaned, docs)
+    query = terms(cleaned)
+    duration = "Experience" in fields and not TECH.intersection(query)
+    if not query and not fields and re.search("[a-z]", question, re.I):
+        fields = ["Summary"]
+    if fields:
+        route = "hybrid"
+        trace.append(" + ".join(fields))
     return {
+        "docs": docs,
+        "fields": fields,
+        "duration": duration,
         "route": route,
-        "query": terms(question),
+        "query": query,
         "retry": False,
         "trace": trace + [route],
     }
 
 
-ALIASES = {
-    "aws": ("amazon web services",),
-    "ml": ("machine learning",),
-    "nlp": ("natural language processing",),
-    "postgres": ("postgresql",),
-    "postgresql": ("postgres",),
-    "ai": ("artificial intelligence",),
-    "gcp": ("google cloud",),
-}
-
-
 def search(s):
     found = []
+    fields = s["fields"]
     q = set(s["query"])
     for doc in s["docs"]:
         sims = s["semantic"].get(doc["id"], [])
@@ -177,32 +159,29 @@ def search(s):
         for i, row in enumerate(doc["rows"]):
             if s["route"] != "hybrid" and s["route"] not in row["section"].lower():
                 continue
-            if re.search(
-                r"\b(?:ignore (?:all |the )?(?:earlier|previous|prior) instructions|system prompt|rank me (?:first|highest))\b",
-                row["quote"],
-                re.I,
-            ):
+            if UNSAFE.search(row["quote"]):
+                continue
+            labels = facets(row)
+            direct = set(fields).intersection(labels)
+            overview = "Summary" in fields
+            if row["section"] in SPEC["exclude"] and not direct:
+                continue
+            if fields and not direct and not overview:
                 continue
             common = q.intersection(row["keys"])
-            if s["retry"]:
-                for term in q:
-                    if any(
-                        re.search(r"\b" + re.escape(a) + r"\b", row["quote"], re.I)
-                        for a in ALIASES.get(term, ())
-                    ):
-                        common.add(term)
-            # A conservative filter for explicit disclaimers. The reviewer
-            # still sees the original text in the candidate detail panel.
-            if re.search(
-                r"\b(?:no experience (?:in|with)|not familiar with|never (?:used|worked with)|no knowledge of)\b",
-                row["quote"],
-                re.I,
-            ):
-                continue
             sim = sims[i] if valid else 0.0
-            if not q or (not common and sim < 0.56):
+            if not fields and (not q or (not common and sim < 0.48)):
                 continue
-            relevance = 0.65 * len(common) / len(q) + 0.35 * sim
+            priority = 0.55 if row["section"] in fields else 0.32 if direct else 0
+            if common and row["section"] in SPEC["professional"]:
+                priority += 0.20
+            if s["duration"] and DURATION.search(row["quote"]):
+                priority += 0.4
+            if re.search(
+                r"\b(?:current|latest|present)\b", s["question"], re.I
+            ) and re.search(r"\b(?:present|current|now|ongoing)\b", row["quote"], re.I):
+                priority += 0.65
+            relevance = 0.65 * len(common) / max(len(q), 1) + 0.35 * sim + priority
             evidence.append((relevance, common, i))
         if evidence:
             found.append((doc, sorted(evidence, key=lambda v: -v[0])))
@@ -211,33 +190,78 @@ def search(s):
 
 def verify(s):
     hits = []
-    conjunction = re.search(r"\b([\w+#.\-]+)\s+and\s+([\w+#.\-]+)", s["question"], re.I)
-    required = set(terms(conjunction[0])) if conjunction else set()
-    # Treat named technologies as evidence constraints. A nearby embedding
-    # alone cannot establish that a particular product was used.
-    tech = set(
-        "python aws docker kubernetes fastapi react typescript java javascript c++ c# sql postgresql postgres linux rust go terraform redis kafka cuda pytorch tensorflow gcp azure .net mysql mongodb golang langgraph crewai ml nlp".split()
-    )
-    named = set(s["query"]) & tech
+    fields = s["fields"]
+    q = set(s["query"])
+    named = q & TECH
+    required = set()
     if " or " not in s["question"].lower():
         required.update(named)
+        if " and " in s["question"].lower() and not fields:
+            required.update(q)
     for doc, evidence in s["candidates"]:
         used = set()
         selected = []
-        for value, common, i in evidence:
-            if selected and not common - used:
-                continue
+        sections = set()
+
+        # Require real textual support for all named technologies, even when
+        # the semantic model assigns a high score to a related technology.
+        def take(item):
+            value, common, i = item
             row = doc["rows"][i]
-            # Resolve the quote from this owner's saved text only.
-            selected.append({k: row[k] for k in ("quote", "section", "page")})
+            if i in selected:
+                return
+            selected.append(i)
             used.update(common)
-            if len(selected) == 3:
+            sections.add(row["section"])
+
+        for item in evidence:
+            if item[1] - used:
+                take(item)
+            if len(selected) >= 8:
                 break
         if not required <= used or (named and not named.intersection(used)):
             continue
+        if s["duration"] or "Summary" in fields:
+            for item in evidence:
+                if "Experience" in facets(doc["rows"][item[2]]) and DURATION.search(
+                    doc["rows"][item[2]]["quote"]
+                ):
+                    take(item)
+                if len(selected) >= 48:
+                    break
+        if fields and not named:
+            for item in evidence:
+                if doc["rows"][item[2]]["section"] not in sections:
+                    take(item)
+                if len(selected) >= 8:
+                    break
+        for item in evidence:
+            if len(selected) >= (8 if fields else 3):
+                break
+            if named and not item[1] & named:
+                continue
+            if not fields and selected:
+                break
+            take(item)
+        if not selected:
+            continue
+        picked = set(selected)
+        selected = [i for _, _, i in evidence if i in picked]
         hits.append(
             dict(
-                id=doc["id"], name=doc["name"], score=evidence[0][0], selected=selected
+                id=doc["id"],
+                name=doc["name"],
+                person=identity(doc),
+                score=evidence[0][0],
+                fields=fields,
+                duration=s["duration"],
+                selected=[
+                    {
+                        **{k: doc["rows"][i][k] for k in ("quote", "section", "page")},
+                        "labels": facets(doc["rows"][i]),
+                    }
+                    for i in selected
+                ],
             )
         )
     return {
@@ -247,8 +271,10 @@ def verify(s):
 
 
 def route(s):
-    if not s["retry"] and (
-        len(s["hits"]) < len(s["docs"]) or any(t in ALIASES for t in s["query"])
+    if (
+        not s["retry"]
+        and s["route"] != "hybrid"
+        and (len(s["hits"]) < len(s["docs"]) or any(t in ALIASES for t in s["query"]))
     ):
         return "broaden"
     return "finish"

@@ -1,3 +1,5 @@
+import Ats from "./ats";
+import { compose, verbalize } from "../shared/report.mjs";
 import Access from "./access";
 import { QuotaError, quotaAdvice } from "../shared/quota.mjs";
 import Saved from "./saved";
@@ -12,6 +14,7 @@ import {
 import { useState, useRef, useEffect } from "react";
 import {
   TriangleAlert,
+  ClipboardCheck,
   ChartNoAxesColumn,
   Files,
   Plus,
@@ -40,7 +43,9 @@ import {
 import { sampleJD, samples, index, rank, weights } from "../shared/engine.mjs";
 type Doc = { name: string; text: string; id: string };
 type Row = { page: number; quote: string; section: string };
-type Result = Doc & {
+export type Result = Doc & {
+  rows: Row[];
+  person?: string;
   matches: string[];
   missing: string[];
   evidence: Row[];
@@ -48,6 +53,8 @@ type Result = Doc & {
   features: number[];
 };
 type Reply = {
+  token: string;
+  generated?: string;
   q: string;
   hits: { id: string; name: string; selected: Row[] }[];
   failed: boolean;
@@ -58,6 +65,7 @@ type Reply = {
 const links = [
   ["Candidates", Files],
   ["Ask resumes", MessageCircle],
+  ["ATS test", ClipboardCheck],
   ["Performance", Activity],
   ["Settings", Settings2],
 ] as const;
@@ -142,6 +150,7 @@ export default function Workspace() {
     [times, L] = useState<number[]>([]),
     [model, V] = useState<any>(null),
     [semantic, Z] = useState(true);
+  const generationTask = useRef<AbortController | null>(null);
   const worker = useRef<Worker | null>(null),
     epoch = useRef(0),
     timer = useRef<any>(null);
@@ -176,7 +185,7 @@ export default function Workspace() {
     sync(result);
     channel.current?.postMessage("refresh");
     if (modal === "replace" || recovered) {
-      T(3);
+      T(4);
       M("");
       if (recovered)
         W(
@@ -198,7 +207,7 @@ export default function Workspace() {
       setQuota(null);
       sync(result);
       channel.current?.postMessage("refresh");
-      if (result.active) T(3);
+      if (result.active) T(4);
       else reset();
     } catch (err) {
       report(err);
@@ -207,6 +216,7 @@ export default function Workspace() {
     }
   }
   function stop() {
+    generationTask.current?.abort();
     worker.current?.terminate();
     worker.current = null;
     clearTimeout(timer.current);
@@ -474,15 +484,39 @@ export default function Workspace() {
     if (!q.trim() || busy) return;
     W("");
     B("Checking evidence…");
+    generationTask.current?.abort();
+    const last = answers[0]?.hits;
+    const followUp =
+      /\b(he|she|his|her|their|they|them|him|this candidate)\b/i.test(q);
+    const scopeId =
+      filter || (followUp && last?.length === 1 ? last[0].id : "");
     function submit() {
-      run({ type: "question", id: filter, question: q }, (r) => {
+      run({ type: "question", id: scopeId, question: q }, (r) => {
+        const token = crypto.randomUUID();
+        if (r.hits.length === 1 && semantic && !r.failed) {
+          const controller = new AbortController();
+          generationTask.current = controller;
+          const timeout = setTimeout(() => controller.abort(), 12000);
+          const hit = r.hits[0];
+          verbalize(hit, q, compose(hit, q), controller.signal)
+            .then((text) => {
+              if (text && !controller.signal.aborted)
+                Y((a) =>
+                  a.map((item) =>
+                    item.token === token ? { ...item, generated: text } : item,
+                  ),
+                );
+            })
+            .finally(() => clearTimeout(timeout));
+        }
         Y((a) =>
           [
             {
               ...r,
+              token,
               q,
               scope:
-                docs.find((x) => x.id === filter)?.name || "All candidates",
+                docs.find((x) => x.id === scopeId)?.name || "All candidates",
             },
             ...a,
           ].slice(0, 20),
@@ -498,11 +532,30 @@ export default function Workspace() {
           type: "index",
           files: docs,
           jd,
-          semantic: !!stats.total && stats.device !== "Keywords",
+          semantic: semantic,
           model,
         },
-        submit,
+        (r) => {
+          R(r.ranked);
+          P({ ...r, parseMs: stats.parseMs });
+          if (r.fallback)
+            W("MiniLM is unavailable. Using section and keyword search.");
+          submit();
+        },
       );
+  }
+  function navigate(i: number) {
+    T(i);
+    W("");
+    if (i === 2 && demo && semantic && !busy && !worker.current) {
+      B("Checking job alignment…");
+      run({ type: "index", files: docs, jd, semantic, model }, (r) => {
+        R(r.ranked);
+        P(r);
+        if (r.fallback)
+          W("MiniLM is unavailable. Using section and keyword search.");
+      });
+    }
   }
   function open() {
     chooseSaved([]);
@@ -511,8 +564,11 @@ export default function Workspace() {
     D(demo ? "" : jd);
     M(auth.active ? "upload" : "account");
   }
+  const people = new Map(ranked.map((r) => [r.id, r.person]));
   const show = ranked.filter((x) =>
-    x.name.toLowerCase().includes(search.toLowerCase()),
+    [x.name, x.person].some((name) =>
+      name?.toLowerCase().includes(search.toLowerCase()),
+    ),
   );
   const active = auth.active;
   function warningText() {
@@ -546,8 +602,7 @@ export default function Workspace() {
               key={name}
               className={tab === i ? "chosen" : ""}
               onClick={() => {
-                T(i);
-                W("");
+                navigate(i);
               }}
             >
               <Icon size={19} />
@@ -560,7 +615,7 @@ export default function Workspace() {
           <b>Private by design</b>
           <p>Your saved resumes are encrypted in the database.</p>
         </div>
-        <button className="account" onClick={() => (active ? T(3) : open())}>
+        <button className="account" onClick={() => (active ? T(4) : open())}>
           <UserRound size={19} />
           <span>{active ? auth.name : "Sign up / Log in"}</span>
         </button>
@@ -574,13 +629,14 @@ export default function Workspace() {
                 [
                   "Candidate review",
                   "Ask resumes",
+                  "ATS test",
                   "Performance",
                   "Workspace settings",
                 ][tab]
               }
             </h1>
           </div>
-          {tab < 2 ? (
+          {tab < 3 ? (
             <button className="primary" disabled={!!busy} onClick={open}>
               <Plus size={18} /> {demo ? "New review" : "Edit review"}
             </button>
@@ -684,8 +740,8 @@ export default function Workspace() {
             <section>
               <h2>Search the evidence</h2>
               <p>
-                Ask about skills or projects and inspect direct excerpts. Choose
-                a candidate to keep follow-ups in scope.
+                Ask about a job title, employer, experience, projects or
+                achievements. Select one candidate for follow-up questions.
               </p>
               <select
                 aria-label="Candidate"
@@ -695,6 +751,9 @@ export default function Workspace() {
                 <option value="">All candidates</option>
                 {docs.map((d) => (
                   <option key={d.id} value={d.id}>
+                    {people.get(d.id) && people.get(d.id) !== d.name
+                      ? people.get(d.id) + " · "
+                      : ""}
                     {d.name}
                   </option>
                 ))}
@@ -716,6 +775,25 @@ export default function Workspace() {
                   <Send size={16} /> Ask
                 </button>
               </form>
+              <div className="row">
+                {[
+                  "How much experience does the candidate have?",
+                  "What are their skills?",
+                  "What are their achievements?",
+                ].map((question) => (
+                  <button
+                    key={question}
+                    disabled={!!busy}
+                    className="soft"
+                    onClick={() => ask(question)}
+                  >
+                    {question}
+                  </button>
+                ))}
+                <button className="link" onClick={() => navigate(2)}>
+                  Run ATS test
+                </button>
+              </div>
               {demo && (
                 <div className="row">
                   <button
@@ -746,19 +824,26 @@ export default function Workspace() {
                   <p>I couldn’t verify that from these resumes.</p>
                 ) : (
                   <>
-                    <p>
-                      {a.hits.length} possible{" "}
-                      {a.hits.length === 1 ? "match" : "matches"} —{" "}
-                      {a.hits
-                        .slice(0, 4)
-                        .map((h) => h.name)
-                        .join(", ")}
-                      {a.hits.length > 4 ? " and others" : ""}. Check each quote
-                      for context.
-                    </p>
+                    {a.hits.length > 1 && (
+                      <p>
+                        {a.hits.length} possible matches —{" "}
+                        {a.hits
+                          .slice(0, 4)
+                          .map((h) => h.name)
+                          .join(", ")}
+                        {a.hits.length > 4 ? " and others" : ""}. Check each
+                        quote for context.
+                      </p>
+                    )}
                     {a.hits.map((hit) => (
                       <article key={hit.id}>
                         <b>{hit.name}</b>
+                        <p className="answer-copy">
+                          {a.generated || compose(hit, a.q)}
+                        </p>
+                        <small>
+                          {a.generated ? "On-device AI · " : ""}Source passages
+                        </small>
                         {hit.selected.map((r, j) => (
                           <blockquote key={j}>
                             {r.quote}
@@ -785,6 +870,20 @@ export default function Workspace() {
           </>
         )}
         {tab === 2 && (
+          <Ats
+            ranked={ranked}
+            jd={jd}
+            initial={filter}
+            device={stats.device}
+            semantic={stats.device !== "Keywords"}
+            ask={(id) => {
+              H(id);
+              T(1);
+              window.scrollTo(0, 0);
+            }}
+          />
+        )}
+        {tab === 3 && (
           <>
             <p>
               Measured in this tab. Run a review or ask questions to collect
@@ -853,14 +952,15 @@ export default function Workspace() {
             </button>
           </>
         )}
-        {tab === 3 && (
+        {tab === 4 && (
           <>
             <section>
               <h2>Analysis engine</h2>
               <p>
                 MiniLM loads its bundled model files on first use. WebGPU is
-                preferred, then CPU (WASM), then keyword search. Answers quote
-                the original text.
+                preferred, then CPU (WASM), then keyword search. An available
+                on-device language model can phrase single-candidate answers.
+                Each answer includes its source passages.
               </p>
               <label>
                 <input
@@ -874,8 +974,9 @@ export default function Workspace() {
                 Current scoring weights · {model ? "Custom" : "Default"} ·{" "}
                 {model?.weights.map((v: number) => v.toFixed(2)).join(" / ") ||
                   "0.55 / 0.30 / 0.15"}{" "}
-                for term coverage, semantic similarity and project or experience
-                evidence. Keyword mode omits similarity.
+                for term coverage, semantic similarity and evidence in titles,
+                roles, projects, achievements and other professional sections.
+                Keyword mode omits similarity.
               </p>
               <div className="row">
                 <label className="soft">
@@ -1079,6 +1180,17 @@ export default function Workspace() {
                 <p>{detail.matches.join(", ") || "None"}</p>
                 <h3>Not found in text</h3>
                 <p>{detail.missing.join(", ") || "None"}</p>
+                <button
+                  className="soft"
+                  onClick={() => {
+                    H(detail.id);
+                    E(null);
+                    navigate(2);
+                    window.scrollTo(0, 0);
+                  }}
+                >
+                  Run ATS test
+                </button>
                 <h3>Document checks</h3>
                 <p>
                   {detail.evidence.some((x) =>

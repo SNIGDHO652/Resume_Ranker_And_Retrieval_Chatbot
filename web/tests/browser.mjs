@@ -124,7 +124,7 @@ try {
       name: "TestCandidate.txt",
       mimeType: "text/plain",
       buffer: Buffer.from(
-        "Experience\nBuilt Python services using Docker for SAMPLE_ONLY_7421.",
+        "Asha Rao\nJob designation: Platform Engineer\nExperience\nPlatform Engineer at Orchid Labs | Jan 2020 - Dec 2022\nEngineer at North Inc | Jun 2022 - Dec 2023\nBuilt Python services using Docker for SAMPLE_ONLY_7421.\nKey Projects: Designed a metrics service.\nAwards: Won the engineering prize.\nTechnical Skills: Python, Docker\nEducation: B.Tech",
       ),
     },
     { name: "Portrait.pdf", mimeType: "application/pdf", buffer: resumePdf },
@@ -166,6 +166,38 @@ try {
   console.log(
     "Verified encrypted storage workflow, scoring, Q&A, and cache reuse on",
     runtime,
+  );
+  await btn("Ask resumes").click();
+  await page
+    .getByLabel("Question", { exact: true })
+    .fill("How much experience does Asha have?");
+  await btn("Ask").click();
+  await expect(page.locator(".answer-copy").first()).toContainText(
+    "4 years of documented",
+  );
+  await page
+    .getByLabel("Question", { exact: true })
+    .fill("What are her achievements?");
+  await btn("Ask").click();
+  await expect(page.locator(".answer-copy").first()).toContainText(
+    /engineering prize/i,
+  );
+  await btn("ATS test").click();
+  await expect(page.getByLabel("Resume to test")).toBeVisible();
+  await expect(page.locator(".atsSummary")).toContainText("Platform Engineer");
+  await expect(page.locator(".atsSummary")).toContainText("4 years");
+  await expect(page.getByText("Semantic fit", { exact: true })).toBeVisible();
+  await page
+    .locator(".sourceGroup summary")
+    .filter({ hasText: "Projects" })
+    .click();
+  await expect(page.locator(".ats blockquote:visible").first()).toContainText(
+    "metrics service",
+  );
+  await page.getByLabel("Resume to test").selectOption({ index: 1 });
+  await expect(page.locator(".ats")).not.toContainText("Orchid Labs");
+  console.log(
+    "Verified ATS, document isolation, overlap calculation and follow-up.",
   );
   await btn("Settings").click();
   await expect(page.getByText(/Passkeys are optional/)).toBeVisible();

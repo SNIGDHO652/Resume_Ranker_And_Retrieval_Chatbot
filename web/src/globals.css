@@ -751,3 +751,120 @@ main > .quota-banner {
   outline: 2px solid #17776a;
   outline-offset: 2px;
 }
+
+.ats,
+.ats summary,
+.answer-copy {
+  overflow-wrap: anywhere;
+}
+.atsSummary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 24px;
+  align-items: center;
+  background: linear-gradient(110deg, #e3f1ec, #f7fce9);
+}
+.atsSummary select {
+  display: block;
+  width: 100%;
+  max-width: 440px;
+  margin: 8px 0 18px;
+}
+.atsSummary p {
+  margin: 4px 0 10px;
+}
+.atsScore {
+  background: #123f39;
+  border-radius: 14px;
+  padding: 22px 30px;
+  color: white;
+}
+.atsScore small {
+  color: #d5f998;
+}
+.atsScore strong {
+  font-size: 3.1rem;
+  margin: 6px 0 10px;
+  font-variant-numeric: tabular-nums;
+}
+.atsScore span {
+  font-size: 0.83rem;
+  color: #d6ede3;
+  letter-spacing: normal;
+}
+.ats summary {
+  color: #0b695b;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 12px 0;
+}
+.atsJD {
+  white-space: pre-wrap;
+}
+.metricLine {
+  display: grid;
+  grid-template-columns: 160px 1fr 90px;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0;
+}
+.metricLine b {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.metricLine meter {
+  width: 100%;
+  height: 16px;
+  accent-color: #198060;
+}
+.metricLine meter::-webkit-meter-optimum-value {
+  background: #198060;
+}
+.checkLine,
+.sourceGroup {
+  border-top: 1px solid #dfebe6;
+}
+.checkLine {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 0;
+}
+.checkLine svg {
+  flex-shrink: 0;
+  margin-top: 3px;
+}
+.checkLine p {
+  margin: 3px 0;
+}
+.answer-copy {
+  color: #173f39;
+  font-size: 1.06rem;
+  line-height: 1.65;
+  font-weight: 500;
+  white-space: pre-line;
+}
+.ats .fine {
+  margin-bottom: 0;
+}
+@media (max-width: 590px) {
+  .atsSummary {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .atsScore {
+    padding: 16px;
+  }
+  .atsScore strong {
+    font-size: 2.3rem;
+  }
+  .metricLine {
+    grid-template-columns: 1fr auto;
+    gap: 2px;
+    font-size: 0.9rem;
+  }
+  .metricLine meter {
+    grid-column: 1/-1;
+    grid-row: 2;
+  }
+}

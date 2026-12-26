@@ -9,7 +9,13 @@ export default defineConfig({
         this.emitFile({
           type: "asset",
           fileName: "engine.mjs",
-          source: readFileSync("shared/engine.mjs"),
+          source: readFileSync("shared/engine.mjs", "utf8").replace(
+            /^import spec from .*?;/,
+            () =>
+              "const spec = " +
+              readFileSync("shared/sections.json", "utf8") +
+              ";",
+          ),
         });
       },
     },
